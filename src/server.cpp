@@ -1,6 +1,7 @@
 #include "server.hpp"
 
 #include "access.hpp"
+#include "image.hpp"
 
 #include <boost/asio/steady_timer.hpp>
 #include <boost/asio/this_coro.hpp>
@@ -288,6 +289,35 @@ json select_field(const json& message, const std::string& path) {
         }
     }
     return *at;
+}
+
+template <typename T>
+T deserialize(const TopicTap::Sample& sample) {
+    T message;
+    rclcpp::Serialization<T>().deserialize_message(sample.message.get(), &message);
+    return message;
+}
+
+std::string joined(const std::vector<std::string>& items, const char* separator = ", ") {
+    std::string out;
+    for (const auto& item : items) {
+        out += (out.empty() ? "" : separator) + item;
+    }
+    return out;
+}
+
+json stamp_json(const builtin_interfaces::msg::Time& stamp) {
+    return json{{"sec", stamp.sec}, {"nanosec", stamp.nanosec}};
+}
+
+/// A tool result with an image and, as text and structured content, what it shows.
+json image_result(const EncodedImage& image, const json& details) {
+    return json{
+        {"content",
+         json::array(
+             {json{{"type", "image"}, {"data", base64(image.bytes)}, {"mimeType", image.mime_type}},
+              json{{"type", "text"}, {"text", details.dump()}}})},
+        {"structuredContent", details}};
 }
 
 }  // namespace
@@ -781,6 +811,112 @@ mcp::Task<json> cancel_action_goal(mcp::Context& ctx, Tools tools, json args) {
     co_return out;
 }
 
+// Pictures.
+
+/// The type of @p topic, which must be one of @p accepted.
+std::shared_ptr<const MessageType> picture_type(Ros& ros, const std::string& topic,
+                                                const std::vector<std::string>& accepted,
+                                                const char* tool_name) {
+    const auto type = ros.topic_type(topic, std::nullopt);
+    if (std::find(accepted.begin(), accepted.end(), type->name) == accepted.end()) {
+        throw std::invalid_argument(topic + " carries " + type->name + "; " + tool_name + " reads " +
+                                    joined(accepted, " and ") + " topics, which list_topics shows");
+    }
+    return type;
+}
+
+/// The next message on @p topic; throws RosError when none comes in time.
+mcp::Task<TopicTap::Sample> next_message(mcp::Context& ctx, Ros& ros, std::string topic,
+                                         std::shared_ptr<const MessageType> type, double timeout,
+                                         QosRequest qos) {
+    const auto tap = ros.tap(topic, std::move(type), 1, true, qos);
+    if (!co_await wait_until(ctx, Clock::now() + seconds(timeout),
+                             [&tap] { return tap->count() > 0; })) {
+        throw RosError("No message on " + topic + ": " + stopped(ctx, timeout) +
+                       ". topic_info shows who publishes, and with which QoS.");
+    }
+    co_return *tap->latest();
+}
+
+mcp::Task<json> view_image(mcp::Context& ctx, Tools tools, json args) {
+    Ros& ros = tools->ros;
+    const std::string topic = qualified_name(required_string(args, "topic"));
+    co_await settle(ctx, *tools);
+    const auto type = picture_type(
+        ros, topic, {"sensor_msgs/msg/Image", "sensor_msgs/msg/CompressedImage"}, "view_image");
+    const double timeout = number_arg(args, "timeout", 0.1, 300).value_or(5);
+    const auto max_size =
+        static_cast<std::uint32_t>(count_arg(args, "max_size", 16, 4096).value_or(1024));
+    const auto sample = co_await next_message(ctx, ros, topic, type, timeout, qos_arg(args));
+
+    json details{{"topic", topic}, {"type", type->name}};
+    EncodedImage encoded;
+    if (type->name == "sensor_msgs/msg/CompressedImage") {
+        const auto message = deserialize<sensor_msgs::msg::CompressedImage>(sample);
+        encoded = compressed_image(message);
+        details["frame_id"] = message.header.frame_id;
+        details["stamp"] = stamp_json(message.header.stamp);
+        details["format"] = message.format;
+        if (encoded.width && encoded.height) {
+            details["width"] = *encoded.width;
+            details["height"] = *encoded.height;
+        }
+        details["note"] = "Sent as published, without scaling.";
+    } else {
+        const auto message = deserialize<sensor_msgs::msg::Image>(sample);
+        details["frame_id"] = message.header.frame_id;
+        details["stamp"] = stamp_json(message.header.stamp);
+        details["encoding"] = message.encoding;
+        details["width"] = message.width;
+        details["height"] = message.height;
+        const Picture picture = shrink(camera_picture(message, details), max_size);
+        details["shown"] = {{"width", picture.width}, {"height", picture.height}};
+        encoded = EncodedImage{"image/png", encode_png(picture), picture.width, picture.height};
+    }
+    co_return image_result(encoded, details);
+}
+
+mcp::Task<json> view_map(mcp::Context& ctx, Tools tools, json args) {
+    Ros& ros = tools->ros;
+    const std::string topic = qualified_name(string_arg(args, "topic").value_or("/map"));
+    co_await settle(ctx, *tools);
+    const auto type = picture_type(ros, topic, {"nav_msgs/msg/OccupancyGrid"}, "view_map");
+    const double timeout = number_arg(args, "timeout", 0.1, 300).value_or(5);
+    const auto max_size =
+        static_cast<std::uint32_t>(count_arg(args, "max_size", 16, 4096).value_or(1024));
+    const auto sample = co_await next_message(ctx, ros, topic, type, timeout, qos_arg(args));
+
+    const auto map = deserialize<nav_msgs::msg::OccupancyGrid>(sample);
+    json details{{"topic", topic}, {"stamp", stamp_json(map.header.stamp)}};
+    const Picture picture = map_picture(map, max_size, details);
+    details["shown"] = {{"width", picture.width}, {"height", picture.height}};
+    co_return image_result(
+        EncodedImage{"image/png", encode_png(picture), picture.width, picture.height}, details);
+}
+
+mcp::Task<json> view_point_cloud(mcp::Context& ctx, Tools tools, json args) {
+    Ros& ros = tools->ros;
+    const std::string topic = qualified_name(required_string(args, "topic"));
+    co_await settle(ctx, *tools);
+    const auto type = picture_type(ros, topic, {"sensor_msgs/msg/PointCloud2"}, "view_point_cloud");
+    const double timeout = number_arg(args, "timeout", 0.1, 300).value_or(5);
+    CloudView view;
+    view.range = number_arg(args, "range", 0.5, 1000).value_or(10);
+    view.size = static_cast<std::uint32_t>(count_arg(args, "size", 64, 2048).value_or(512));
+    view.z_min = number_arg(args, "z_min", -1000, 1000);
+    view.z_max = number_arg(args, "z_max", -1000, 1000);
+    if (view.z_min && view.z_max && *view.z_min >= *view.z_max) {
+        throw std::invalid_argument("z_min must be below z_max");
+    }
+    const auto sample = co_await next_message(ctx, ros, topic, type, timeout, qos_arg(args));
+
+    const auto cloud = deserialize<sensor_msgs::msg::PointCloud2>(sample);
+    json details{{"topic", topic}, {"stamp", stamp_json(cloud.header.stamp)}};
+    const Picture picture = cloud_picture(cloud, view, details);
+    co_return image_result(
+        EncodedImage{"image/png", encode_png(picture), picture.width, picture.height}, details);
+}
+
 }  // namespace
 
 // Resources: ros://graph, and the latest message of each topic as ros://topic{+topic}.
@@ -974,6 +1110,14 @@ RosTools::RosTools(mcp::Server& server, Ros& ros, const Options& options, Spawn 
                             return run(ctx, tools, args);
                         });
     };
+    // Tools whose handlers return a complete CallToolResult, such as one with an image.
+    const auto add_raw = [&server, tools = shared_](
+                             mcp::Tool definition, mcp::Task<json> (*run)(mcp::Context&, Tools, json)) {
+        server.add_raw_tool(std::move(definition),
+                            [tools, run](mcp::Context& ctx, const json& args) -> mcp::Task<json> {
+                                return run(ctx, tools, args);
+                            });
+    };
     const auto add_query = [&server, tools = shared_](mcp::Tool definition, GraphQuery query) {
         server.add_tool(
             std::move(definition),
@@ -1125,6 +1269,64 @@ RosTools::RosTools(mcp::Server& server, Ros& ros, const Options& options, Spawn 
                            {"node"}),
              g_READS),
         get_parameters);
+
+    // Pictures.
+    const json timeout_property{{"type", "number"},
+                                {"minimum", 0.1},
+                                {"maximum", 300},
+                                {"description", "Seconds to wait for a message (default 5)"}};
+    const json max_size_property{
+        {"type", "integer"},
+        {"minimum", 16},
+        {"maximum", 4096},
+        {"description",
+         "Scale the picture down so that its longer side is at most this (default 1024)"}};
+    add_raw(tool("view_image", "View a camera image",
+                 "The next image on a sensor_msgs/msg/Image or CompressedImage topic, as an image you "
+                 "can see. Raw images become PNG, scaled down to max_size; depth images (16UC1, 32FC1) "
+                 "are shown nearer brighter, with their range in the text. Compressed images come as "
+                 "published.",
+                 object_schema({{"topic", property("string", "The topic, such as /camera/image_raw")},
+                                {"max_size", max_size_property},
+                                {"timeout", timeout_property},
+                                {"qos", qos_property()}},
+                               {"topic"}),
+                 g_READS),
+            view_image);
+    add_raw(tool("view_map", "View a map",
+                 "The next nav_msgs/msg/OccupancyGrid on a topic, such as a SLAM map or a costmap, as "
+                 "an image: free white, occupied black, unknown light blue, with +y up. The text gives "
+                 "the meters per pixel and the origin, to turn pixels into map coordinates.",
+                 object_schema({{"topic", property("string", "The topic (default /map)")},
+                                {"max_size", max_size_property},
+                                {"timeout", timeout_property},
+                                {"qos", qos_property()}}),
+                 g_READS),
+            view_map);
+    add_raw(
+        tool("view_point_cloud", "View a point cloud",
+             "The next sensor_msgs/msg/PointCloud2 on a topic, seen from above in its own frame "
+             "as an image: +x up, +y left, the frame origin at the white cross in the middle, "
+             "colored by height from blue to red.",
+             object_schema(
+                 {{"topic", property("string", "The topic, such as /points")},
+                  {"range",
+                   {{"type", "number"},
+                    {"minimum", 0.5},
+                    {"maximum", 1000},
+                    {"description", "Meters shown in each direction from the origin (default 10)"}}},
+                  {"size",
+                   {{"type", "integer"},
+                    {"minimum", 64},
+                    {"maximum", 2048},
+                    {"description", "Side of the square image in pixels (default 512)"}}},
+                  {"z_min", property("number", "Leave out points lower than this, such as the floor")},
+                  {"z_max", property("number", "Leave out points higher than this, such as a ceiling")},
+                  {"timeout", timeout_property},
+                  {"qos", qos_property()}},
+                 {"topic"}),
+             g_READS),
+        view_point_cloud);
 
     if (!options.read_only) {
         add(tool(
@@ -1279,8 +1481,10 @@ std::string server_instructions(const Options& options) {
         "list_services and list_actions; node_info and topic_info show who talks to whom and with "
         "which QoS, and describe_interface shows the fields of any installed message, service or "
         "action type. echo reads messages, topic_hz measures rates, get_parameters reads a node's "
-        "parameters, and lookup_transform and list_frames read /tf. Messages are JSON objects with "
-        "the type's field names; long arrays in returned messages are shortened to {length, head}.";
+        "parameters, and lookup_transform and list_frames read /tf. view_image, view_map and "
+        "view_point_cloud show camera images, maps and point clouds as images. Messages are JSON "
+        "objects with the type's field names; long arrays in returned messages are shortened to "
+        "{length, head}.";
     if (options.read_only) {
         text +=
             " This server is read-only: it does not publish, call services, send goals or set "

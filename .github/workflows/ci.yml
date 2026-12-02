@@ -155,10 +155,10 @@ jobs:
           run-install: false
           cache: false
 
-      # The SDK also needs Boost and nlohmann/json. The release environment's assimp depends on
-      # boost-cpp, which conflicts with libboost-devel, so that environment uses boost-cpp.
-      # RoboStack uses libboost-devel, whose CMake config files CMake 4 requires, and also provides
-      # the ROS packages.
+      # The SDK also needs Boost and nlohmann/json, and the server zlib. The release environment's
+      # assimp depends on boost-cpp, which conflicts with libboost-devel, so that environment uses
+      # boost-cpp. RoboStack uses libboost-devel, whose CMake config files CMake 4 requires, and also
+      # provides the ROS packages.
       - name: Install the dependencies
         shell: pwsh
         working-directory: C:\pixi_ws
@@ -168,6 +168,7 @@ jobs:
           if (-not (Select-String -Path pixi.toml -Pattern '^nlohmann_json\s*=' -Quiet)) {
             $packages += 'nlohmann_json'
           }
+          $packages += 'zlib'
           if ('${{ matrix.source }}' -eq 'release') {
             $packages += 'boost-cpp'
           } else {

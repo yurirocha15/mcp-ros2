@@ -16,6 +16,7 @@ endif()
 find_package(ament_cmake REQUIRED)
 find_package(action_msgs REQUIRED)
 find_package(geometry_msgs REQUIRED)
+find_package(nav_msgs REQUIRED)
 find_package(rcl REQUIRED)
 find_package(rcl_action REQUIRED)
 find_package(rcl_interfaces REQUIRED)
@@ -34,8 +35,11 @@ find_package(rosidl_runtime_c REQUIRED)
 find_package(rosidl_runtime_cpp REQUIRED)
 find_package(rosidl_typesupport_cpp REQUIRED)
 find_package(rosidl_typesupport_introspection_cpp REQUIRED)
+find_package(sensor_msgs REQUIRED)
 find_package(tf2 REQUIRED)
 find_package(tf2_ros REQUIRED)
+# PNG compression for the images the server returns.
+find_package(ZLIB REQUIRED)
 
 ament_package_xml()
 
@@ -77,8 +81,14 @@ configure_file(src/version.hpp.in
                "${CMAKE_CURRENT_BINARY_DIR}/generated/version.hpp" @ONLY)
 
 add_library(
-  mcp_ros2_core STATIC src/access.cpp src/message_json.cpp src/options.cpp
-                       src/ros_bridge.cpp src/server.cpp src/type_support.cpp)
+  mcp_ros2_core STATIC
+  src/access.cpp
+  src/image.cpp
+  src/message_json.cpp
+  src/options.cpp
+  src/ros_bridge.cpp
+  src/server.cpp
+  src/type_support.cpp)
 target_include_directories(
   mcp_ros2_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src"
                        "${CMAKE_CURRENT_BINARY_DIR}/generated")
@@ -88,7 +98,9 @@ target_link_libraries(
     ${_mcp_sdk}
     ${action_msgs_TARGETS}
     ${geometry_msgs_TARGETS}
+    ${nav_msgs_TARGETS}
     ${rcl_interfaces_TARGETS}
+    ${sensor_msgs_TARGETS}
     rcl::rcl
     rcl_action::rcl_action
     rclcpp::rclcpp
@@ -99,7 +111,8 @@ target_link_libraries(
     rosidl_typesupport_cpp::rosidl_typesupport_cpp
     rosidl_typesupport_introspection_cpp::rosidl_typesupport_introspection_cpp
     tf2::tf2
-    tf2_ros::tf2_ros)
+    tf2_ros::tf2_ros
+    ZLIB::ZLIB)
 if(WIN32)
   # windows.h must not define min and max as macros.
   target_compile_definitions(mcp_ros2_core PUBLIC NOMINMAX)

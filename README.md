@@ -2,7 +2,8 @@
 
 An [MCP](https://modelcontextprotocol.io) server for ROS 2. It lets an AI agent look at a running
 ROS 2 system and act on it: list nodes, topics, services and actions, read and publish messages,
-call services, send action goals, read and set parameters, and look up transforms.
+call services, send action goals, read and set parameters, look up transforms, and see camera
+images, maps and point clouds.
 
 The server is a ROS 2 node written in C++ on rclcpp and the
 [MCP C++ SDK](https://github.com/yurirocha15/mcp-cpp-sdk). It needs nothing else running, such as
@@ -47,6 +48,9 @@ These are calls an MCP client made to the server, with turtlesim running next to
 | `describe_interface` | The fields of a message, service or action type. |
 | `echo` | Waits for the next messages on a topic; `field` picks part of each one. |
 | `topic_hz` | Message rate, the spread of the time between messages, and bandwidth. |
+| `view_image` | The next camera image, raw, compressed or depth, as an image the agent sees. |
+| `view_map` | An occupancy grid, such as a SLAM map or a costmap, as an image, with its scale and origin. |
+| `view_point_cloud` | A point cloud seen from above, colored by height. |
 | `lookup_transform` | A transform from `/tf` and `/tf_static`, with roll, pitch and yaw. |
 | `list_frames` | The coordinate frames heard of. |
 | `get_parameters` | A node's parameters and their values. |
@@ -127,7 +131,7 @@ environment and build:
 
 ```bat
 cd C:\pixi_ws
-pixi add boost-cpp
+pixi add boost-cpp zlib
 pixi shell
 call C:\pixi_ws\ros2-windows\local_setup.bat
 mkdir C:\mcp_ws\src
@@ -142,11 +146,11 @@ ros2 run mcp_ros2 mcp_ros2 --version
 Jazzy's newest Windows binary release is older than rclcpp 28.1.18, so for Jazzy use a
 [RoboStack](https://robostack.github.io/GettingStarted.html) environment instead, with
 `https://prefix.dev/robostack-jazzy` and `conda-forge` as its channels. Add ROS, the build
-dependencies and the test dependencies to it in place of `pixi add boost-cpp`, and leave out the
-`ros2-windows` setup script:
+dependencies and the test dependencies to it in place of `pixi add boost-cpp zlib`, and leave out
+the `ros2-windows` setup script:
 
 ```bat
-pixi add ros-jazzy-ros-base ros-jazzy-tf2-ros ros-dev-tools cmake openssl nlohmann_json ^
+pixi add ros-jazzy-ros-base ros-jazzy-tf2-ros ros-dev-tools cmake openssl nlohmann_json zlib ^
   "libboost-devel>=1.90,<1.91" ros-jazzy-ament-cmake-gtest ros-jazzy-test-msgs ros-jazzy-example-interfaces
 ```
 
@@ -246,7 +250,8 @@ The server is one node, spun on a thread of its own. Each tool runs as a corouti
 and waits for the node's thread without blocking other calls. Types come from each interface
 package's type support libraries, loaded by name; generic publishers, subscriptions, service clients
 and action clients carry the messages, and `rosidl_typesupport_introspection_cpp` layouts convert
-them to and from JSON.
+them to and from JSON. The server encodes the pictures `view_image`, `view_map` and
+`view_point_cloud` return as PNG itself, with zlib.
 
 ## License
 

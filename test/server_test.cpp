@@ -1,5 +1,8 @@
-// End-to-end tests of the server binary over stdio, against a test node (Robot) with a published
-// topic, subscribed topics, a service, an action, parameters and a static transform.
+// End-to-end tests of the server binary over stdio, against a test node (Robot) with published
+// topics (camera images, a map and a point cloud among them), subscribed topics, a service, an
+// action, parameters and a static transform.
+
+#include "image.hpp"
 
 #include <mcp/mcp.hpp>
 #include <mcp/transport/http_client.hpp>
@@ -10,8 +13,12 @@
 #include <geometry_msgs/msg/transform_stamped.hpp>
 #include <geometry_msgs/msg/twist.hpp>
 #include <geometry_msgs/msg/twist_stamped.hpp>
+#include <nav_msgs/msg/occupancy_grid.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <rclcpp_action/rclcpp_action.hpp>
+#include <sensor_msgs/msg/compressed_image.hpp>
+#include <sensor_msgs/msg/image.hpp>
+#include <sensor_msgs/msg/point_cloud2.hpp>
 #include <std_msgs/msg/string.hpp>
 #include <tf2_ros/static_transform_broadcaster.hpp>
 
@@ -30,15 +37,21 @@
 #include <csignal>
 #endif
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
+#include <limits>
 #include <mutex>
 #include <numbers>
 #include <optional>
+#include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -48,8 +61,8 @@ using namespace std::chrono_literals;
 using Fibonacci = example_interfaces::action::Fibonacci;
 using FibonacciHandle = rclcpp_action::ServerGoalHandle<Fibonacci>;
 
-/// Test node with a publisher, subscriptions, a service, an action server, parameters and a
-/// static transform.
+/// Test node with publishers, subscriptions, a service, an action server, parameters and a static
+/// transform.
 class Robot {
    public:
     Robot() : node_(std::make_shared<rclcpp::Node>("test_robot")) {
@@ -59,11 +72,22 @@ class Robot {
         node_->declare_parameter("flags", std::vector<bool>{true, false});
 
         chatter_ = node_->create_publisher<std_msgs::msg::String>("chatter", 10);
+        camera_ = node_->create_publisher<sensor_msgs::msg::Image>("camera/image_raw", 10);
+        compressed_ = node_->create_publisher<sensor_msgs::msg::CompressedImage>(
+            "camera/image_raw/compressed", 10);
+        cloud_ = node_->create_publisher<sensor_msgs::msg::PointCloud2>("points", 10);
         timer_ = node_->create_wall_timer(50ms, [this] {
             std_msgs::msg::String message;
             message.data = "hello " + std::to_string(sent_++);
             chatter_->publish(message);
+            camera_->publish(camera_image());
+            compressed_->publish(compressed_image());
+            cloud_->publish(point_cloud());
         });
+        // Published once, as map servers do: late subscribers get it through transient local.
+        map_ = node_->create_publisher<nav_msgs::msg::OccupancyGrid>("map",
+                                                                     rclcpp::QoS(1).transient_local());
+        map_->publish(occupancy_grid());
         commands_ = node_->create_subscription<geometry_msgs::msg::Twist>(
             "commands", 10, [this](const geometry_msgs::msg::Twist& message) {
                 const std::lock_guard lock(mutex_);
@@ -137,6 +161,71 @@ class Robot {
     }
 
    private:
+    /// A 32x16 red rgb8 image.
+    static sensor_msgs::msg::Image camera_image() {
+        sensor_msgs::msg::Image image;
+        image.header.frame_id = "camera";
+        image.width = 32;
+        image.height = 16;
+        image.encoding = "rgb8";
+        image.step = 96;
+        image.data.assign(1536, 0);
+        for (std::size_t i = 0; i < image.data.size(); i += 3) {
+            image.data[i] = 255;
+        }
+        return image;
+    }
+
+    /// A 2x2 gray PNG.
+    static sensor_msgs::msg::CompressedImage compressed_image() {
+        sensor_msgs::msg::CompressedImage image;
+        image.header.frame_id = "camera";
+        image.format = "rgb8; png compressed bgr8";
+        image.data =
+            mcp_ros2::encode_png(mcp_ros2::Picture{2, 2, 3, std::vector<std::uint8_t>(12, 200)});
+        return image;
+    }
+
+    /// Two points in view and one without coordinates.
+    static sensor_msgs::msg::PointCloud2 point_cloud() {
+        sensor_msgs::msg::PointCloud2 cloud;
+        cloud.header.frame_id = "lidar";
+        const std::array<float, 9> points{
+            1.0F, 0.0F, 0.5F, 0.0F, 2.0F, 1.0F, std::numeric_limits<float>::quiet_NaN(), 0.0F, 0.0F};
+        for (const auto& [name, offset] : {std::pair<const char*, std::uint32_t>{"x", 0},
+                                           std::pair<const char*, std::uint32_t>{"y", 4},
+                                           std::pair<const char*, std::uint32_t>{"z", 8}}) {
+            sensor_msgs::msg::PointField field;
+            field.name = name;
+            field.offset = offset;
+            field.datatype = sensor_msgs::msg::PointField::FLOAT32;
+            field.count = 1;
+            cloud.fields.push_back(field);
+        }
+        cloud.height = 1;
+        cloud.width = 3;
+        cloud.point_step = 12;
+        cloud.row_step = 36;
+        cloud.is_dense = false;
+        cloud.data.resize(sizeof points);
+        std::memcpy(cloud.data.data(), points.data(), sizeof points);
+        return cloud;
+    }
+
+    /// A 4x3 map with free, occupied, half-occupied and unknown cells.
+    static nav_msgs::msg::OccupancyGrid occupancy_grid() {
+        nav_msgs::msg::OccupancyGrid map;
+        map.header.frame_id = "map";
+        map.info.resolution = 0.5F;
+        map.info.width = 4;
+        map.info.height = 3;
+        map.info.origin.position.x = -1.0;
+        map.info.origin.position.y = -2.0;
+        map.info.origin.orientation.w = 1.0;
+        map.data = {0, 0, 100, -1, 0, 50, 100, -1, 0, 0, 0, -1};
+        return map;
+    }
+
     void run_fibonacci(const std::shared_ptr<FibonacciHandle>& handle) {
         auto feedback = std::make_shared<Fibonacci::Feedback>();
         auto result = std::make_shared<Fibonacci::Result>();
@@ -172,6 +261,10 @@ class Robot {
     std::optional<geometry_msgs::msg::TwistStamped> last_stamped_;
     std::vector<std::thread> workers_;
     rclcpp::Publisher<std_msgs::msg::String>::SharedPtr chatter_;
+    rclcpp::Publisher<sensor_msgs::msg::Image>::SharedPtr camera_;
+    rclcpp::Publisher<sensor_msgs::msg::CompressedImage>::SharedPtr compressed_;
+    rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr cloud_;
+    rclcpp::Publisher<nav_msgs::msg::OccupancyGrid>::SharedPtr map_;
     rclcpp::TimerBase::SharedPtr timer_;
     rclcpp::Subscription<geometry_msgs::msg::Twist>::SharedPtr commands_;
     rclcpp::Subscription<geometry_msgs::msg::TwistStamped>::SharedPtr stamped_;
@@ -321,6 +414,13 @@ class ServerTest : public ::testing::Test {
         const mcp::CallToolResult result = client_->sync().call_tool(name, args);
         EXPECT_FALSE(result.isError.value_or(false)) << name << ": " << mcp::result_text(result);
         return result.structuredContent.value_or(json::object());
+    }
+
+    /// The whole result, for tools that return images.
+    mcp::CallToolResult call_result(const std::string& name, const json& args = json::object()) {
+        mcp::CallToolResult result = client_->sync().call_tool(name, args);
+        EXPECT_FALSE(result.isError.value_or(false)) << name << ": " << mcp::result_text(result);
+        return result;
     }
 
     std::string call_error(const std::string& name, const json& args = json::object()) {
@@ -532,7 +632,7 @@ TEST_F(ServerTest, ReadOnlyLeavesOutWhatActs) {
     for (const char* acting : {"publish", "call_service", "send_action_goal", "set_parameters"}) {
         EXPECT_EQ(std::find(names.begin(), names.end(), acting), names.end()) << acting;
     }
-    for (const char* reading : {"echo", "get_parameters", "lookup_transform"}) {
+    for (const char* reading : {"echo", "get_parameters", "lookup_transform", "view_image"}) {
         EXPECT_NE(std::find(names.begin(), names.end(), reading), names.end()) << reading;
     }
 }
@@ -615,6 +715,56 @@ TEST_F(ServerTest, FollowsAndCancelsLongGoals) {
     ASSERT_EQ(listed["goals"].size(), 2U);
     EXPECT_EQ(listed["goals"][0]["goal_id"], id);
     EXPECT_NE(call_error("action_goal_status", {{"goal_id", "nope"}}).find("There is no goal nope"),
+              std::string::npos);
+}
+
+TEST_F(ServerTest, ShowsImagesMapsAndPointClouds) {
+    connect();
+    const auto image_of = [](const mcp::CallToolResult& result) -> const mcp::ImageContent* {
+        return result.content.empty() ? nullptr : std::get_if<mcp::ImageContent>(&result.content[0]);
+    };
+
+    const auto camera = call_result("view_image", {{"topic", "/camera/image_raw"}, {"max_size", 16}});
+    const auto* camera_image = image_of(camera);
+    ASSERT_NE(camera_image, nullptr) << mcp::result_text(camera);
+    EXPECT_EQ(camera_image->mimeType, "image/png");
+    // The PNG signature, base64-encoded.
+    EXPECT_EQ(camera_image->data.rfind("iVBORw0KGgo", 0), 0U);
+    const json camera_details = camera.structuredContent.value_or(json::object());
+    EXPECT_EQ(camera_details["encoding"], "rgb8");
+    EXPECT_EQ(camera_details["width"], 32);
+    EXPECT_EQ(camera_details["frame_id"], "camera");
+    EXPECT_EQ(camera_details["shown"], json({{"width", 16}, {"height", 8}}));
+
+    const auto compressed = call_result("view_image", {{"topic", "/camera/image_raw/compressed"}});
+    const auto* compressed_image = image_of(compressed);
+    ASSERT_NE(compressed_image, nullptr) << mcp::result_text(compressed);
+    EXPECT_EQ(compressed_image->mimeType, "image/png");
+    EXPECT_EQ(compressed.structuredContent.value_or(json::object())["width"], 2);
+
+    const auto map = call_result("view_map");
+    ASSERT_NE(image_of(map), nullptr) << mcp::result_text(map);
+    const json map_details = map.structuredContent.value_or(json::object());
+    EXPECT_EQ(map_details["cells"]["width"], 4);
+    EXPECT_EQ(map_details["cells"]["height"], 3);
+    EXPECT_DOUBLE_EQ(map_details["origin"]["y"].get<double>(), -2.0);
+    EXPECT_DOUBLE_EQ(map_details["meters_per_pixel"].get<double>(), 0.5);
+
+    const auto cloud =
+        call_result("view_point_cloud", {{"topic", "/points"}, {"range", 5}, {"size", 64}});
+    ASSERT_NE(image_of(cloud), nullptr) << mcp::result_text(cloud);
+    const json cloud_details = cloud.structuredContent.value_or(json::object());
+    EXPECT_EQ(cloud_details["frame_id"], "lidar");
+    EXPECT_EQ(cloud_details["points"], 3);
+    EXPECT_EQ(cloud_details["points_in_view"], 2);
+    EXPECT_EQ(cloud_details["invalid"], 1);
+    EXPECT_DOUBLE_EQ(cloud_details["heights"]["highest"].get<double>(), 1.0);
+
+    EXPECT_NE(
+        call_error("view_image", {{"topic", "/chatter"}}).find("/chatter carries std_msgs/msg/String"),
+        std::string::npos);
+    EXPECT_NE(call_error("view_point_cloud", {{"topic", "/points"}, {"z_min", 2}, {"z_max", 1}})
+                  .find("z_min must be below z_max"),
               std::string::npos);
 }
 
