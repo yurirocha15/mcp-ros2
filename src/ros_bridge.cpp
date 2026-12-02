@@ -313,13 +313,49 @@ void ActionGoal::cancel() {
 
 // Ros
 
-Ros::Ros(const std::string& node_name, JsonLimits limits) : limits_(limits) {
+Ros::Ros(const std::string& node_name, JsonLimits limits, std::size_t log_capacity)
+    : limits_(limits), log_capacity_(log_capacity) {
     rclcpp::NodeOptions options;
     // The node has no parameters of its own to serve.
     options.start_parameter_services(false);
     node_ = std::make_shared<rclcpp::Node>(node_name, options);
+    if (log_capacity_ > 0) {
+        // Reliable and volatile, which every standard /rosout publisher matches.
+        rosout_ = node_->create_subscription<rcl_interfaces::msg::Log>(
+            "/rosout", rclcpp::QoS(1000).reliable().durability_volatile(),
+            [this](const rcl_interfaces::msg::Log& log) {
+                const std::lock_guard lock(log_mutex_);
+                ++log_count_;
+                logs_.push_back(LogEntry{std::chrono::steady_clock::now(), log});
+                while (logs_.size() > log_capacity_) {
+                    logs_.pop_front();
+                }
+            });
+    }
     executor_.add_node(node_);
     spinner_ = std::thread([this] { executor_.spin(); });
+}
+
+std::vector<LogEntry> Ros::logs() const {
+    const std::lock_guard lock(log_mutex_);
+    return {logs_.begin(), logs_.end()};
+}
+
+std::size_t Ros::log_count() const {
+    const std::lock_guard lock(log_mutex_);
+    return log_count_;
+}
+
+std::vector<std::string> Ros::lifecycle_nodes() const {
+    static constexpr std::string_view g_SUFFIX = "/get_state";
+    std::vector<std::string> out;
+    for (const auto& [name, types] : node_->get_service_names_and_types()) {
+        if (name.size() > g_SUFFIX.size() && name.ends_with(g_SUFFIX) &&
+            std::find(types.begin(), types.end(), "lifecycle_msgs/srv/GetState") != types.end()) {
+            out.push_back(name.substr(0, name.size() - g_SUFFIX.size()));
+        }
+    }
+    return out;
 }
 
 Ros::~Ros() {
@@ -769,6 +805,12 @@ ParameterCall<std::vector<rcl_interfaces::msg::SetParametersResult>> Ros::set_pa
     std::shared_ptr<rclcpp::AsyncParametersClient> client,
     const std::vector<rclcpp::Parameter>& parameters) {
     auto future = client->set_parameters(parameters);
+    return {std::move(client), std::move(future)};
+}
+
+ParameterCall<std::vector<rcl_interfaces::msg::ParameterDescriptor>> Ros::describe_parameters(
+    std::shared_ptr<rclcpp::AsyncParametersClient> client, const std::vector<std::string>& names) {
+    auto future = client->describe_parameters(names);
     return {std::move(client), std::move(future)};
 }
 

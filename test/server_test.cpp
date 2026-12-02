@@ -1,6 +1,6 @@
 // End-to-end tests of the server binary over stdio, against a test node (Robot) with published
 // topics (camera images, a map and a point cloud among them), subscribed topics, a service, an
-// action, parameters and a static transform.
+// action, parameters, a static transform and log messages, and a lifecycle node.
 
 #include "image.hpp"
 
@@ -14,8 +14,10 @@
 #include <geometry_msgs/msg/twist.hpp>
 #include <geometry_msgs/msg/twist_stamped.hpp>
 #include <nav_msgs/msg/occupancy_grid.hpp>
+#include <rcl_interfaces/msg/parameter_descriptor.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <rclcpp_action/rclcpp_action.hpp>
+#include <rclcpp_lifecycle/lifecycle_node.hpp>
 #include <sensor_msgs/msg/compressed_image.hpp>
 #include <sensor_msgs/msg/image.hpp>
 #include <sensor_msgs/msg/point_cloud2.hpp>
@@ -62,11 +64,19 @@ using Fibonacci = example_interfaces::action::Fibonacci;
 using FibonacciHandle = rclcpp_action::ServerGoalHandle<Fibonacci>;
 
 /// Test node with publishers, subscriptions, a service, an action server, parameters and a static
-/// transform.
+/// transform, and a lifecycle node beside it.
 class Robot {
    public:
-    Robot() : node_(std::make_shared<rclcpp::Node>("test_robot")) {
-        node_->declare_parameter("speed", 1.0);
+    Robot()
+        : node_(std::make_shared<rclcpp::Node>("test_robot")),
+          lifecycle_(std::make_shared<rclcpp_lifecycle::LifecycleNode>("test_lifecycle")) {
+        rcl_interfaces::msg::ParameterDescriptor speed;
+        speed.description = "Top speed in m/s";
+        rcl_interfaces::msg::FloatingPointRange speed_range;
+        speed_range.from_value = 0.0;
+        speed_range.to_value = 10.0;
+        speed.floating_point_range.push_back(speed_range);
+        node_->declare_parameter("speed", 1.0, speed);
         node_->declare_parameter("name", "robot");
         node_->declare_parameter("count", 3);
         node_->declare_parameter("flags", std::vector<bool>{true, false});
@@ -130,6 +140,7 @@ class Robot {
         broadcaster_->sendTransform(transform);
 
         executor_.add_node(node_);
+        executor_.add_node(lifecycle_->get_node_base_interface());
         spinner_ = std::thread([this] { executor_.spin(); });
     }
 
@@ -159,6 +170,8 @@ class Robot {
         const std::lock_guard lock(mutex_);
         return last_stamped_;
     }
+
+    void warn(const std::string& text) { RCLCPP_WARN(node_->get_logger(), "%s", text.c_str()); }
 
    private:
     /// A 32x16 red rgb8 image.
@@ -252,6 +265,7 @@ class Robot {
     }
 
     rclcpp::Node::SharedPtr node_;
+    rclcpp_lifecycle::LifecycleNode::SharedPtr lifecycle_;
     rclcpp::executors::MultiThreadedExecutor executor_;
     std::thread spinner_;
     std::atomic<bool> stopping_{false};
@@ -438,6 +452,11 @@ class ServerTest : public ::testing::Test {
         return names;
     }
 
+    bool has_tool(const std::string& name) {
+        const auto names = tool_names();
+        return std::find(names.begin(), names.end(), name) != names.end();
+    }
+
     std::unique_ptr<mcp::Client> client_;
 };
 
@@ -592,6 +611,12 @@ TEST_F(ServerTest, ReadsAndSetsParameters) {
     EXPECT_EQ(all["name"], "robot");
     EXPECT_EQ(all["count"], 3);
     EXPECT_EQ(all["flags"], json({true, false}));
+    const json described =
+        call("get_parameters", {{"node", "/test_robot"}, {"names", {"speed", "name"}}});
+    EXPECT_EQ(described["descriptions"]["speed"],
+              json({{"description", "Top speed in m/s"}, {"range", {{"from", 0.0}, {"to", 10.0}}}}))
+        << described.dump();
+    EXPECT_FALSE(described["descriptions"].contains("name")) << described.dump();
 
     // An integer for a double parameter becomes a double.
     const json set = call("set_parameters", {{"node", "/test_robot"}, {"parameters", {{"speed", 2}}}});
@@ -629,10 +654,12 @@ TEST_F(ServerTest, LooksUpTransforms) {
 TEST_F(ServerTest, ReadOnlyLeavesOutWhatActs) {
     connect({"--read-only"});
     const auto names = tool_names();
-    for (const char* acting : {"publish", "call_service", "send_action_goal", "set_parameters"}) {
+    for (const char* acting :
+         {"publish", "call_service", "send_action_goal", "set_parameters", "lifecycle_transition"}) {
         EXPECT_EQ(std::find(names.begin(), names.end(), acting), names.end()) << acting;
     }
-    for (const char* reading : {"echo", "get_parameters", "lookup_transform", "view_image"}) {
+    for (const char* reading : {"echo", "get_parameters", "lookup_transform", "view_image", "get_logs",
+                                "lifecycle_state", "list_interfaces"}) {
         EXPECT_NE(std::find(names.begin(), names.end(), reading), names.end()) << reading;
     }
 }
@@ -718,6 +745,30 @@ TEST_F(ServerTest, FollowsAndCancelsLongGoals) {
               std::string::npos);
 }
 
+TEST_F(ServerTest, EchoesSeveralTopicsAndTimeWindows) {
+    connect();
+    const json several =
+        call("echo", {{"topics", {"/chatter", "camera/image_raw", "/nothing"}}, {"max_array", 4}});
+    ASSERT_EQ(several["topics"].size(), 3U) << several.dump();
+    EXPECT_EQ(several["topics"][0]["topic"], "/chatter");
+    EXPECT_EQ(several["topics"][0]["messages"].size(), 1U);
+    EXPECT_EQ(several["topics"][1]["type"], "sensor_msgs/msg/Image");
+    EXPECT_EQ(several["topics"][1]["messages"][0]["data"]["length"], 1536);
+    EXPECT_NE(several["topics"][2]["error"].get<std::string>().find("give the type"),
+              std::string::npos);
+
+    // 20 messages a second.
+    const json window = call("echo", {{"topic", "/chatter"}, {"duration", 1}});
+    EXPECT_GE(window["messages"].size(), 10U) << window.dump();
+    EXPECT_LE(window["messages"].size(), 30U) << window.dump();
+    EXPECT_EQ(call("echo", {{"topic", "/chatter"}, {"duration", 1}, {"count", 2}})["messages"].size(),
+              2U);
+
+    EXPECT_NE(call_error("echo", {{"topic", "/chatter"}, {"topics", {"/chatter"}}}).find("not both"),
+              std::string::npos);
+    EXPECT_NE(call_error("echo").find("topic or topics is required"), std::string::npos);
+}
+
 TEST_F(ServerTest, ShowsImagesMapsAndPointClouds) {
     connect();
     const auto image_of = [](const mcp::CallToolResult& result) -> const mcp::ImageContent* {
@@ -765,6 +816,87 @@ TEST_F(ServerTest, ShowsImagesMapsAndPointClouds) {
         std::string::npos);
     EXPECT_NE(call_error("view_point_cloud", {{"topic", "/points"}, {"z_min", 2}, {"z_max", 1}})
                   .find("z_min must be below z_max"),
+              std::string::npos);
+}
+
+TEST_F(ServerTest, ReadsLogs) {
+    connect();
+    const json filter{{"level", "warn"}, {"node", "/test_robot"}, {"contains", "MOTOR 2"}};
+    // The server hears messages sent once its /rosout subscription is matched.
+    ASSERT_TRUE(wait_for([this, &filter] {
+        g_robot->warn("motor 2 is hot");
+        return !call("get_logs", filter)["logs"].empty();
+    })) << "no log message arrived";
+    const json logs = call("get_logs", filter);
+    const json& last = logs["logs"].back();
+    EXPECT_EQ(last["level"], "warn");
+    EXPECT_EQ(last["logger"], "test_robot");
+    EXPECT_EQ(last["message"], "motor 2 is hot");
+    EXPECT_TRUE(last.contains("location")) << last.dump();
+    EXPECT_GE(logs["received"].get<std::size_t>(), logs["matched"].get<std::size_t>());
+
+    EXPECT_TRUE(call("get_logs", {{"level", "error"}, {"contains", "motor 2"}})["logs"].empty());
+    EXPECT_EQ(call("get_logs", {{"contains", "motor 2"}, {"limit", 1}})["logs"].size(), 1U);
+    EXPECT_NE(call_error("get_logs", {{"level", "loud"}}).find("level"), std::string::npos);
+
+    connect({"--log-buffer=0"});
+    EXPECT_FALSE(has_tool("get_logs"));
+}
+
+TEST_F(ServerTest, ReadsAndChangesLifecycleStates) {
+    connect();
+    const json state = call("lifecycle_state", {{"node", "/test_lifecycle"}});
+    EXPECT_EQ(state["state"], "unconfigured") << state.dump();
+    EXPECT_TRUE(std::any_of(state["transitions"].begin(), state["transitions"].end(),
+                            [](const json& available) {
+                                return available ==
+                                       json({{"transition", "configure"}, {"to", "inactive"}});
+                            }))
+        << state.dump();
+    const json all = call("lifecycle_state")["nodes"];
+    EXPECT_TRUE(std::any_of(all.begin(), all.end(), [](const json& node) {
+        return node == json({{"node", "/test_lifecycle"}, {"state", "unconfigured"}});
+    })) << all.dump();
+
+    const json refused =
+        call("lifecycle_transition", {{"node", "/test_lifecycle"}, {"transition", "activate"}});
+    EXPECT_EQ(refused["success"], false);
+    EXPECT_EQ(refused["state"], "unconfigured");
+    EXPECT_NE(refused["note"].get<std::string>().find("configure"), std::string::npos)
+        << refused.dump();
+
+    for (const auto& [transition, reached] :
+         {std::pair{"configure", "inactive"}, std::pair{"activate", "active"},
+          std::pair{"deactivate", "inactive"}, std::pair{"cleanup", "unconfigured"}}) {
+        const json changed =
+            call("lifecycle_transition", {{"node", "/test_lifecycle"}, {"transition", transition}});
+        EXPECT_EQ(changed["success"], true) << changed.dump();
+        EXPECT_EQ(changed["state"], reached) << changed.dump();
+    }
+
+    EXPECT_NE(call_error("lifecycle_state", {{"node", "/test_robot"}, {"timeout", 0.5}})
+                  .find("is not available"),
+              std::string::npos);
+    connect({"--allow=/commands"});
+    EXPECT_NE(
+        call_error("lifecycle_transition", {{"node", "/test_lifecycle"}, {"transition", "configure"}})
+            .find("may not change the lifecycle state of /test_lifecycle"),
+        std::string::npos);
+}
+
+TEST_F(ServerTest, ListsInterfaceTypes) {
+    connect();
+    const json counts = call("list_interfaces")["packages"];
+    EXPECT_GE(counts["std_msgs"]["msg"].get<int>(), 10) << counts["std_msgs"].dump();
+    EXPECT_EQ(counts["example_interfaces"]["action"], 1);
+
+    const json services =
+        call("list_interfaces", {{"package", "example_interfaces"}, {"kind", "srv"}})["types"];
+    EXPECT_TRUE(contains_name(services, "example_interfaces/srv/AddTwoInts")) << services.dump();
+    EXPECT_FALSE(contains_name(services, "example_interfaces/msg/String"));
+    EXPECT_TRUE(contains_name(call("list_interfaces", {{"contains", "twiststamped"}})["types"],
+                              "geometry_msgs/msg/TwistStamped"));
+    EXPECT_NE(call_error("list_interfaces", {{"package", "no_such_pkg"}}).find("has no interfaces"),
               std::string::npos);
 }
 

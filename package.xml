@@ -20,8 +20,10 @@
   <build_depend>nlohmann-json-dev</build_depend>
 
   <depend>action_msgs</depend>
+  <depend version_gte="1.8.3">ament_index_cpp</depend>
   <depend>geometry_msgs</depend>
   <depend>libssl-dev</depend>
+  <depend>lifecycle_msgs</depend>
   <depend>mcp_cpp_sdk</depend>
   <depend>nav_msgs</depend>
   <depend>rcl</depend>
@@ -42,6 +44,7 @@
 
   <test_depend>ament_cmake_gtest</test_depend>
   <test_depend>example_interfaces</test_depend>
+  <test_depend>rclcpp_lifecycle</test_depend>
   <test_depend>std_msgs</test_depend>
   <test_depend>test_msgs</test_depend>
 

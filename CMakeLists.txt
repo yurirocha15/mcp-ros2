@@ -15,7 +15,10 @@ endif()
 
 find_package(ament_cmake REQUIRED)
 find_package(action_msgs REQUIRED)
+# The std::filesystem API reached Jazzy in ament_index_cpp 1.8.3.
+find_package(ament_index_cpp 1.8.3 REQUIRED)
 find_package(geometry_msgs REQUIRED)
+find_package(lifecycle_msgs REQUIRED)
 find_package(nav_msgs REQUIRED)
 find_package(rcl REQUIRED)
 find_package(rcl_action REQUIRED)
@@ -86,6 +89,7 @@ add_library(
   src/image.cpp
   src/message_json.cpp
   src/options.cpp
+  src/packages.cpp
   src/ros_bridge.cpp
   src/server.cpp
   src/type_support.cpp)
@@ -97,7 +101,9 @@ target_link_libraries(
   PUBLIC
     ${_mcp_sdk}
     ${action_msgs_TARGETS}
+    ament_index_cpp::ament_index_cpp
     ${geometry_msgs_TARGETS}
+    ${lifecycle_msgs_TARGETS}
     ${nav_msgs_TARGETS}
     ${rcl_interfaces_TARGETS}
     ${sensor_msgs_TARGETS}

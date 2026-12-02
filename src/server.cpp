@@ -2,12 +2,18 @@
 
 #include "access.hpp"
 #include "image.hpp"
+#include "packages.hpp"
+
+#include <lifecycle_msgs/srv/change_state.hpp>
+#include <lifecycle_msgs/srv/get_available_transitions.hpp>
+#include <lifecycle_msgs/srv/get_state.hpp>
 
 #include <boost/asio/steady_timer.hpp>
 #include <boost/asio/this_coro.hpp>
 #include <boost/asio/use_awaitable.hpp>
 
 #include <algorithm>
+#include <cctype>
 #include <charconv>
 #include <chrono>
 #include <cmath>
@@ -32,6 +38,8 @@ constexpr auto g_CLOSE_WAIT = std::chrono::seconds(5);
 constexpr std::size_t g_MAX_GOALS = 100;
 constexpr std::size_t g_HZ_SAMPLES = 200000;
 constexpr std::size_t g_PROGRESS_TEXT = 200;
+constexpr std::size_t g_MAX_ECHO_TOPICS = 20;
+constexpr std::size_t g_INTERFACES_SHOWN = 500;
 
 const std::string g_GRAPH_URI = "ros://graph";
 const std::string g_TOPIC_URI = "ros://topic";
@@ -298,6 +306,12 @@ T deserialize(const TopicTap::Sample& sample) {
     return message;
 }
 
+std::string lower(std::string text) {
+    std::transform(text.begin(), text.end(), text.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return text;
+}
+
 std::string joined(const std::vector<std::string>& items, const char* separator = ", ") {
     std::string out;
     for (const auto& item : items) {
@@ -392,40 +406,128 @@ mcp::Task<json> query_graph(mcp::Context& ctx, Tools tools, GraphQuery query, js
 // node's thread delivers. Each holds a reference to the shared state, which keeps it alive for
 // calls still running at shutdown.
 
+/// A topic echo listens to, or why it cannot.
+struct Echoed {
+    std::string topic;
+    std::shared_ptr<const MessageType> type;
+    std::shared_ptr<TopicTap> tap;
+    std::string error;
+};
+
 mcp::Task<json> echo(mcp::Context& ctx, Tools tools, json args) {
     Ros& ros = tools->ros;
-    const std::string topic = qualified_name(required_string(args, "topic"));
+    const auto single = string_arg(args, "topic");
+    std::vector<std::string> names;
+    if (const auto it = args.find("topics"); it != args.end() && it->is_array()) {
+        for (const json& name : *it) {
+            if (name.is_string() && !name.get<std::string>().empty()) {
+                const std::string qualified = qualified_name(name.get<std::string>());
+                if (std::find(names.begin(), names.end(), qualified) == names.end()) {
+                    names.push_back(qualified);
+                }
+            }
+        }
+    }
+    if (single && !names.empty()) {
+        throw std::invalid_argument("Give topic or topics, not both");
+    }
+    if (single) {
+        names.push_back(qualified_name(required_string(args, "topic")));
+    }
+    if (names.empty()) {
+        throw std::invalid_argument("topic or topics is required");
+    }
+    if (names.size() > g_MAX_ECHO_TOPICS) {
+        throw std::invalid_argument("topics takes at most " + std::to_string(g_MAX_ECHO_TOPICS) +
+                                    " topics");
+    }
+    const auto given_type = string_arg(args, "type");
+    if (given_type && names.size() > 1) {
+        throw std::invalid_argument("type applies to a single topic");
+    }
     co_await settle(ctx, *tools);
-    const auto type = ros.topic_type(topic, string_arg(args, "type"));
-    const std::size_t count = count_arg(args, "count", 1, 100).value_or(1);
+    const auto duration = number_arg(args, "duration", 0.1, 300);
+    const std::size_t count = count_arg(args, "count", 1, 100).value_or(duration ? 100 : 1);
     const double timeout = number_arg(args, "timeout", 0.1, 300).value_or(5);
     const auto field = string_arg(args, "field");
     const JsonLimits limits = limits_arg(args, ros.limits());
+    const QosRequest qos = qos_arg(args);
 
-    const auto tap = ros.tap(topic, type, count, true, qos_arg(args));
-    const bool complete = co_await wait_until(
-        ctx, Clock::now() + seconds(timeout), [&tap, count] { return tap->count() >= count; },
-        [&tap, count]() -> std::optional<Progress> {
-            const std::size_t received = tap->count();
-            return Progress{static_cast<double>(received), static_cast<double>(count),
-                            "Received " + std::to_string(received) + " of " + std::to_string(count)};
-        });
+    std::vector<Echoed> echoed;
+    for (const std::string& name : names) {
+        Echoed entry{name, nullptr, nullptr, {}};
+        try {
+            entry.type = ros.topic_type(name, given_type);
+            entry.tap = ros.tap(name, entry.type, count, true, qos);
+        } catch (const std::exception& error) {
+            if (single) {
+                throw;
+            }
+            entry.error = error.what();
+        }
+        echoed.push_back(std::move(entry));
+    }
+    const auto received = [&echoed, count] {
+        std::size_t total = 0;
+        for (const Echoed& entry : echoed) {
+            total += entry.tap ? std::min(entry.tap->count(), count) : 0;
+        }
+        return total;
+    };
+    std::size_t expected = 0;
+    for (const Echoed& entry : echoed) {
+        expected += entry.tap ? count : 0;
+    }
 
-    json messages = json::array();
-    for (const auto& sample : tap->samples()) {
-        json message = ros.message_json(*tap, sample, limits);
-        messages.push_back(field ? select_field(message, *field) : std::move(message));
+    const auto start = Clock::now();
+    if (duration) {
+        co_await wait_until(
+            ctx, start + seconds(*duration), [] { return false; },
+            [&]() -> std::optional<Progress> {
+                const double elapsed = std::chrono::duration<double>(Clock::now() - start).count();
+                return Progress{rounded(elapsed, 1), *duration,
+                                std::to_string(received()) + " messages"};
+            });
+    } else {
+        co_await wait_until(
+            ctx, start + seconds(timeout), [&] { return received() >= expected; },
+            [&]() -> std::optional<Progress> {
+                return Progress{
+                    static_cast<double>(received()), static_cast<double>(expected),
+                    "Received " + std::to_string(received()) + " of " + std::to_string(expected)};
+            });
     }
-    json out{{"topic", topic}, {"type", type->name}, {"messages", std::move(messages)}};
-    if (!complete) {
-        out["note"] = ctx.is_cancelled()
-                          ? std::string("The call was cancelled.")
-                          : "Timed out after " + number_text(timeout) + " s with " +
-                                std::to_string(out["messages"].size()) + " of " +
-                                std::to_string(count) +
-                                " messages. topic_info shows who publishes, and with which QoS.";
+    const double waited = duration ? *duration : timeout;
+
+    json results = json::array();
+    for (const Echoed& entry : echoed) {
+        if (!entry.tap) {
+            results.push_back(json{{"topic", entry.topic}, {"error", entry.error}});
+            continue;
+        }
+        json messages = json::array();
+        for (const auto& sample : entry.tap->samples()) {
+            json message = ros.message_json(*entry.tap, sample, limits);
+            messages.push_back(field ? select_field(message, *field) : std::move(message));
+        }
+        json out{{"topic", entry.topic}, {"type", entry.type->name}, {"messages", std::move(messages)}};
+        const std::size_t got = out["messages"].size();
+        if (ctx.is_cancelled()) {
+            out["note"] = "The call was cancelled.";
+        } else if (duration && got == 0) {
+            out["note"] = "No messages in " + number_text(waited) +
+                          " s. topic_info shows who publishes, and with which QoS.";
+        } else if (!duration && got < count) {
+            out["note"] = "Timed out after " + number_text(waited) + " s with " + std::to_string(got) +
+                          " of " + std::to_string(count) +
+                          " messages. topic_info shows who publishes, and with which QoS.";
+        }
+        results.push_back(std::move(out));
     }
-    co_return out;
+    if (single) {
+        co_return results.front();
+    }
+    co_return json{{"topics", std::move(results)}};
 }
 
 mcp::Task<json> topic_hz(mcp::Context& ctx, Tools tools, json args) {
@@ -626,6 +728,37 @@ mcp::Task<std::shared_ptr<rclcpp::AsyncParametersClient>> ready_parameter_client
     co_return client;
 }
 
+/// What a parameter descriptor tells beyond the value: its description, constraints, range and
+/// whether it is read-only. Empty when it tells nothing more.
+json descriptor_json(const rcl_interfaces::msg::ParameterDescriptor& descriptor) {
+    json out = json::object();
+    if (!descriptor.description.empty()) {
+        out["description"] = descriptor.description;
+    }
+    if (!descriptor.additional_constraints.empty()) {
+        out["constraints"] = descriptor.additional_constraints;
+    }
+    if (descriptor.read_only) {
+        out["read_only"] = true;
+    }
+    if (descriptor.dynamic_typing) {
+        out["dynamic_typing"] = true;
+    }
+    const auto range = [&out](auto from, auto to, auto step) {
+        out["range"] = {{"from", from}, {"to", to}};
+        if (step != 0) {
+            out["range"]["step"] = step;
+        }
+    };
+    for (const auto& bounds : descriptor.floating_point_range) {
+        range(bounds.from_value, bounds.to_value, bounds.step);
+    }
+    for (const auto& bounds : descriptor.integer_range) {
+        range(bounds.from_value, bounds.to_value, bounds.step);
+    }
+    return out;
+}
+
 template <typename T>
 mcp::Task<T> parameter_result(mcp::Context& ctx, ParameterCall<T> call, const std::string& node,
                               Clock::time_point deadline, double timeout) {
@@ -657,14 +790,34 @@ mcp::Task<json> get_parameters(mcp::Context& ctx, Tools tools, json args) {
         std::sort(names.begin(), names.end());
     }
     json values = json::object();
+    json descriptions = json::object();
+    std::optional<std::string> note;
     if (!names.empty()) {
         const auto parameters =
             co_await parameter_result(ctx, ros.get_parameters(client, names), node, deadline, timeout);
         for (const auto& parameter : parameters) {
             values[parameter.get_name()] = parameter_json(parameter.get_parameter_value());
         }
+        try {
+            const auto described = co_await parameter_result(
+                ctx, ros.describe_parameters(client, names), node, deadline, timeout);
+            for (const auto& descriptor : described) {
+                if (json entry = descriptor_json(descriptor); !entry.empty()) {
+                    descriptions[descriptor.name] = std::move(entry);
+                }
+            }
+        } catch (const RosError& error) {
+            note = std::string("The parameters' descriptions are missing: ") + error.what();
+        }
     }
-    co_return json{{"node", node}, {"parameters", std::move(values)}};
+    json out{{"node", node}, {"parameters", std::move(values)}};
+    if (!descriptions.empty()) {
+        out["descriptions"] = std::move(descriptions);
+    }
+    if (note) {
+        out["note"] = *note;
+    }
+    co_return out;
 }
 
 mcp::Task<json> set_parameters(mcp::Context& ctx, Tools tools, json args) {
@@ -915,6 +1068,311 @@ mcp::Task<json> view_point_cloud(mcp::Context& ctx, Tools tools, json args) {
     const Picture picture = cloud_picture(cloud, view, details);
     co_return image_result(
         EncodedImage{"image/png", encode_png(picture), picture.width, picture.height}, details);
+}
+
+// Logs.
+
+/// The /rosout level number of @p name, such as 30 for warn.
+std::uint8_t log_level(const std::string& name) {
+    using Log = rcl_interfaces::msg::Log;
+    const std::string wanted = lower(name);
+    if (wanted == "debug") {
+        return Log::DEBUG;
+    }
+    if (wanted == "info") {
+        return Log::INFO;
+    }
+    if (wanted == "warn" || wanted == "warning") {
+        return Log::WARN;
+    }
+    if (wanted == "error") {
+        return Log::ERROR;
+    }
+    if (wanted == "fatal") {
+        return Log::FATAL;
+    }
+    throw std::invalid_argument("level is debug, info, warn, error or fatal, not " + name);
+}
+
+std::string log_level_name(std::uint8_t level) {
+    using Log = rcl_interfaces::msg::Log;
+    if (level >= Log::FATAL) {
+        return "fatal";
+    }
+    if (level >= Log::ERROR) {
+        return "error";
+    }
+    if (level >= Log::WARN) {
+        return "warn";
+    }
+    if (level >= Log::INFO) {
+        return "info";
+    }
+    return "debug";
+}
+
+/// Whether the logger @p name belongs to @p node: a node name such as /robot1/controller, whose
+/// logger is robot1.controller, or else any part of a logger name.
+bool logger_matches(const std::string& name, const std::string& node) {
+    if (!node.starts_with("/")) {
+        return lower(name).find(lower(node)) != std::string::npos;
+    }
+    std::string logger = node.substr(1);
+    std::replace(logger.begin(), logger.end(), '/', '.');
+    return name == logger || name.starts_with(logger + ".");
+}
+
+mcp::Task<json> get_logs(mcp::Context& /*ctx*/, Tools tools, json args) {
+    Ros& ros = tools->ros;
+    const std::uint8_t minimum = log_level(string_arg(args, "level").value_or("info"));
+    const auto node = string_arg(args, "node");
+    const auto contains = string_arg(args, "contains");
+    const auto within = number_arg(args, "seconds", 0.1, 86400);
+    const std::size_t limit = count_arg(args, "limit", 1, 1000).value_or(50);
+
+    const auto now = Clock::now();
+    const auto entries = ros.logs();
+    std::vector<const LogEntry*> matched;
+    for (const LogEntry& entry : entries) {
+        const auto& log = entry.log;
+        if (log.level < minimum || (node && !logger_matches(log.name, *node)) ||
+            (contains && lower(log.msg).find(lower(*contains)) == std::string::npos) ||
+            (within && now - entry.received > seconds(*within))) {
+            continue;
+        }
+        matched.push_back(&entry);
+    }
+    const std::size_t first = matched.size() > limit ? matched.size() - limit : 0;
+    json logs = json::array();
+    for (std::size_t i = first; i < matched.size(); ++i) {
+        const auto& log = matched[i]->log;
+        json item{{"level", log_level_name(log.level)},
+                  {"logger", log.name},
+                  {"message", log.msg},
+                  {"seconds_ago",
+                   rounded(std::chrono::duration<double>(now - matched[i]->received).count(), 1)}};
+        if (log.level >= rcl_interfaces::msg::Log::WARN && !log.file.empty()) {
+            item["location"] = log.file + ":" + std::to_string(log.line) + " (" + log.function + ")";
+        }
+        logs.push_back(std::move(item));
+    }
+    const std::size_t received = ros.log_count();
+    json out{{"logs", std::move(logs)}, {"matched", matched.size()}, {"received", received}};
+    std::vector<std::string> notes;
+    if (first > 0) {
+        notes.push_back("Only the newest " + std::to_string(limit) + " of " +
+                        std::to_string(matched.size()) +
+                        " matching messages are shown; narrow the filters or raise limit.");
+    }
+    if (received > entries.size()) {
+        notes.push_back("The server keeps the newest " + std::to_string(ros.log_capacity()) +
+                        " of the " + std::to_string(received) + " messages received since it started.");
+    }
+    if (!notes.empty()) {
+        out["note"] = joined(notes, " ");
+    }
+    co_return out;
+}
+
+// Lifecycle nodes.
+
+/// Calls @p service, of the type @p Service, and returns its response.
+template <typename Service>
+mcp::Task<std::shared_ptr<typename Service::Response>> call_typed(
+    mcp::Context& ctx, Ros& ros, std::string service,
+    std::shared_ptr<typename Service::Request> request, Clock::time_point deadline, double timeout) {
+    auto client = ros.client<Service>(service);
+    if (!co_await wait_until(ctx, deadline, [&client] { return client->service_is_ready(); })) {
+        throw RosError("The service " + service + " is not available: " + stopped(ctx, timeout));
+    }
+    auto sent = client->async_send_request(request);
+    const auto id = sent.request_id;
+    auto response = sent.future.share();
+    if (!co_await wait_until(ctx, deadline, [&response] { return is_ready(response); })) {
+        client->remove_pending_request(id);
+        throw RosError("No response from " + service + ": " + stopped(ctx, timeout));
+    }
+    co_return response.get();
+}
+
+/// The state a lifecycle transition ends in when it succeeds. Nodes report the transition state
+/// it passes through, such as configuring, as its goal.
+std::string settled_state(const std::string& goal) {
+    static const std::map<std::string, std::string> g_SETTLED{{"configuring", "inactive"},
+                                                              {"cleaningup", "unconfigured"},
+                                                              {"activating", "active"},
+                                                              {"deactivating", "inactive"},
+                                                              {"shuttingdown", "finalized"}};
+    const auto it = g_SETTLED.find(goal);
+    return it != g_SETTLED.end() ? it->second : goal;
+}
+
+/// The transitions a lifecycle node can take from its current state, as {transition, to}.
+mcp::Task<json> lifecycle_transitions(mcp::Context& ctx, Ros& ros, std::string node,
+                                      Clock::time_point deadline, double timeout) {
+    using Transitions = lifecycle_msgs::srv::GetAvailableTransitions;
+    const auto response =
+        co_await call_typed<Transitions>(ctx, ros, node + "/get_available_transitions",
+                                         std::make_shared<Transitions::Request>(), deadline, timeout);
+    json out = json::array();
+    for (const auto& available : response->available_transitions) {
+        out.push_back(json{{"transition", available.transition.label},
+                           {"to", settled_state(available.goal_state.label)}});
+    }
+    co_return out;
+}
+
+mcp::Task<json> lifecycle_state(mcp::Context& ctx, Tools tools, json args) {
+    using GetState = lifecycle_msgs::srv::GetState;
+    Ros& ros = tools->ros;
+    const double timeout = number_arg(args, "timeout", 0.1, 60).value_or(5);
+    co_await settle(ctx, *tools);
+    const auto deadline = Clock::now() + seconds(timeout);
+
+    if (const auto node = string_arg(args, "node"); node && !node->empty()) {
+        const std::string name = qualified_name(*node);
+        const auto state = co_await call_typed<GetState>(
+            ctx, ros, name + "/get_state", std::make_shared<GetState::Request>(), deadline, timeout);
+        json transitions = co_await lifecycle_transitions(ctx, ros, name, deadline, timeout);
+        co_return json{{"node", name},
+                       {"state", state->current_state.label},
+                       {"transitions", std::move(transitions)}};
+    }
+
+    // Every lifecycle node's state, asked of all at once.
+    struct Asked {
+        std::string node;
+        rclcpp::Client<GetState>::SharedPtr client;
+        std::optional<std::shared_future<GetState::Response::SharedPtr>> response;
+        std::int64_t id = 0;
+    };
+    std::vector<Asked> asked;
+    for (const std::string& node : ros.lifecycle_nodes()) {
+        asked.push_back(Asked{node, ros.client<GetState>(node + "/get_state"), std::nullopt, 0});
+    }
+    co_await wait_until(ctx, deadline, [&asked] {
+        return std::all_of(asked.begin(), asked.end(),
+                           [](const Asked& one) { return one.client->service_is_ready(); });
+    });
+    for (Asked& one : asked) {
+        if (one.client->service_is_ready()) {
+            auto sent = one.client->async_send_request(std::make_shared<GetState::Request>());
+            one.id = sent.request_id;
+            one.response = sent.future.share();
+        }
+    }
+    co_await wait_until(ctx, deadline, [&asked] {
+        return std::all_of(asked.begin(), asked.end(),
+                           [](const Asked& one) { return !one.response || is_ready(*one.response); });
+    });
+    json nodes = json::array();
+    for (Asked& one : asked) {
+        if (one.response && is_ready(*one.response)) {
+            nodes.push_back(
+                json{{"node", one.node}, {"state", one.response->get()->current_state.label}});
+        } else {
+            if (one.response) {
+                one.client->remove_pending_request(one.id);
+            }
+            nodes.push_back(
+                json{{"node", one.node}, {"state", nullptr}, {"note", "did not answer in time"}});
+        }
+    }
+    json out{{"nodes", std::move(nodes)}};
+    if (asked.empty()) {
+        out["note"] = "No node offers the lifecycle services. Managed nodes, such as Nav2's, do.";
+    }
+    co_return out;
+}
+
+mcp::Task<json> lifecycle_transition(mcp::Context& ctx, Tools tools, json args) {
+    using ChangeState = lifecycle_msgs::srv::ChangeState;
+    using GetState = lifecycle_msgs::srv::GetState;
+    Ros& ros = tools->ros;
+    const std::string node = qualified_name(required_string(args, "node"));
+    tools->access.check("change the lifecycle state of", node);
+    const std::string transition = lower(required_string(args, "transition"));
+    const double timeout = number_arg(args, "timeout", 0.1, 300).value_or(30);
+    co_await settle(ctx, *tools);
+    const auto deadline = Clock::now() + seconds(timeout);
+
+    const auto before = co_await call_typed<GetState>(
+        ctx, ros, node + "/get_state", std::make_shared<GetState::Request>(), deadline, timeout);
+    auto request = std::make_shared<ChangeState::Request>();
+    // The node looks the transition up by its label from the current state.
+    request->transition.label = transition;
+    const auto changed =
+        co_await call_typed<ChangeState>(ctx, ros, node + "/change_state", request, deadline, timeout);
+    const auto after = co_await call_typed<GetState>(
+        ctx, ros, node + "/get_state", std::make_shared<GetState::Request>(), deadline, timeout);
+    json out{{"node", node},
+             {"transition", transition},
+             {"success", changed->success},
+             {"from", before->current_state.label},
+             {"state", after->current_state.label}};
+    if (!changed->success) {
+        json transitions = co_await lifecycle_transitions(ctx, ros, node, deadline, timeout);
+        std::vector<std::string> labels;
+        for (const json& available : transitions) {
+            labels.push_back(available.at("transition").get<std::string>());
+        }
+        out["note"] = "The node did not take the transition. From " + after->current_state.label +
+                      " it can take: " + (labels.empty() ? std::string("none") : joined(labels)) + ".";
+    }
+    co_return out;
+}
+
+// Interfaces.
+
+mcp::Task<json> list_interfaces(mcp::Context& /*ctx*/, Tools /*tools*/, json args) {
+    const auto package = string_arg(args, "package");
+    const auto contains = string_arg(args, "contains");
+    const auto kind = string_arg(args, "kind");
+    if (kind && *kind != "msg" && *kind != "srv" && *kind != "action") {
+        throw std::invalid_argument("kind is msg, srv or action, not " + *kind);
+    }
+    const auto all = installed_interfaces();
+    if (!package && !contains && !kind) {
+        json packages = json::object();
+        for (const auto& [name, types] : all) {
+            json counts = json::object();
+            for (const auto& type : types) {
+                const std::string type_kind = type.substr(0, type.find('/'));
+                counts[type_kind] = counts.value(type_kind, 0) + 1;
+            }
+            packages[name] = std::move(counts);
+        }
+        co_return json{{"packages", std::move(packages)},
+                       {"note", "Counts per package; package, kind or contains list the type names."}};
+    }
+    if (package && all.find(*package) == all.end()) {
+        throw std::invalid_argument("The package " + *package +
+                                    " has no interfaces, or is not installed; list_interfaces without "
+                                    "arguments lists the packages that have some");
+    }
+    json types = json::array();
+    std::size_t matched = 0;
+    for (const auto& [name, package_types] : all) {
+        if (package && name != *package) {
+            continue;
+        }
+        for (const auto& type : package_types) {
+            const std::string full = name + "/" + type;
+            if ((kind && !type.starts_with(*kind + "/")) ||
+                (contains && lower(full).find(lower(*contains)) == std::string::npos)) {
+                continue;
+            }
+            if (++matched <= g_INTERFACES_SHOWN) {
+                types.push_back(full);
+            }
+        }
+    }
+    json out{{"types", std::move(types)}};
+    if (matched > g_INTERFACES_SHOWN) {
+        out["note"] = "Showing " + std::to_string(g_INTERFACES_SHOWN) + " of " +
+                      std::to_string(matched) + " types; narrow the filters.";
+    }
+    co_return out;
 }
 
 }  // namespace
@@ -1186,22 +1644,36 @@ RosTools::RosTools(mcp::Server& server, Ros& ros, const Options& options, Spawn 
 
     // Topics.
     add(tool("echo", "Read messages",
-             "Waits for the next messages on a topic and returns them as JSON. Arrays longer than "
-             "max_array come back as {length, head}. field picks part of each message, such as "
+             "Waits for the next messages on a topic, or on several, and returns them as JSON. With "
+             "duration it listens that long and returns what arrived. Arrays longer than max_array "
+             "come back as {length, head}. field picks part of each message, such as "
              "pose.pose.position.",
              object_schema(
                  {{"topic", property("string", "The topic, such as /odom")},
+                  {"topics",
+                   {{"type", "array"},
+                    {"items", {{"type", "string"}}},
+                    {"minItems", 1},
+                    {"maxItems", g_MAX_ECHO_TOPICS},
+                    {"description", "Several topics to read at once, instead of topic"}}},
                   {"type", property("string", "The message type, when no node uses the topic yet")},
                   {"count",
                    {{"type", "integer"},
                     {"minimum", 1},
                     {"maximum", 100},
-                    {"description", "How many messages to wait for (default 1)"}}},
+                    {"description",
+                     "How many messages to wait for on each topic (default 1); with duration, the "
+                     "most to return of each, the newest (default 100)"}}},
+                  {"duration",
+                   {{"type", "number"},
+                    {"minimum", 0.1},
+                    {"maximum", 300},
+                    {"description", "Listen this many seconds and return what arrived"}}},
                   {"timeout",
                    {{"type", "number"},
                     {"minimum", 0.1},
                     {"maximum", 300},
-                    {"description", "Seconds to wait (default 5)"}}},
+                    {"description", "Seconds to wait without duration (default 5)"}}},
                   {"field", property("string",
                                      "A dotted path into each message, such as "
                                      "pose.position or ranges.0")},
@@ -1209,8 +1681,7 @@ RosTools::RosTools(mcp::Server& server, Ros& ros, const Options& options, Spawn 
                    {{"type", "integer"},
                     {"minimum", 1},
                     {"description", "Show at most this many values of each array"}}},
-                  {"qos", qos_property()}},
-                 {"topic"}),
+                  {"qos", qos_property()}}),
              g_READS),
         echo);
     add(tool("topic_hz", "Measure a topic",
@@ -1258,7 +1729,9 @@ RosTools::RosTools(mcp::Server& server, Ros& ros, const Options& options, Spawn 
         list_frames);
 
     // Parameters.
-    add(tool("get_parameters", "Read parameters", "The parameters of a node and their values.",
+    add(tool("get_parameters", "Read parameters",
+             "The parameters of a node and their values and, where the node gives them, their "
+             "descriptions, allowed ranges and whether they are read-only.",
              object_schema({{"node", property("string", "The node, such as /turtlesim")},
                             {"names", string_list_property("The parameters to read (default: all)")},
                             {"timeout",
@@ -1327,6 +1800,59 @@ RosTools::RosTools(mcp::Server& server, Ros& ros, const Options& options, Spawn 
                  {"topic"}),
              g_READS),
         view_point_cloud);
+
+    // Logs.
+    if (options.log_buffer > 0) {
+        add(tool(
+                "get_logs", "Read logs",
+                "Log messages the nodes sent to /rosout since this server started, newest last, "
+                "filtered by level, node and text. Use it to find out why something failed.",
+                object_schema(
+                    {{"level",
+                      {{"type", "string"},
+                       {"enum", {"debug", "info", "warn", "error", "fatal"}},
+                       {"description", "The lowest level to return (default info)"}}},
+                     {"node", property("string",
+                                       "A node, such as /controller_server, or part of a logger name")},
+                     {"contains", property("string", "Only messages containing this text")},
+                     {"seconds",
+                      {{"type", "number"},
+                       {"minimum", 0.1},
+                       {"maximum", 86400},
+                       {"description", "Only messages from the last this many seconds"}}},
+                     {"limit",
+                      {{"type", "integer"},
+                       {"minimum", 1},
+                       {"maximum", 1000},
+                       {"description", "The most messages to return, the newest (default 50)"}}}}),
+                g_READS),
+            get_logs);
+    }
+
+    // Lifecycle nodes and interface types.
+    add(tool("lifecycle_state", "Read lifecycle states",
+             "The state of a lifecycle (managed) node, such as inactive or active, and the "
+             "transitions it can take from there. Without node, the state of every lifecycle node.",
+             object_schema({{"node", property("string", "The node, such as /controller_server")},
+                            {"timeout",
+                             {{"type", "number"},
+                              {"minimum", 0.1},
+                              {"maximum", 60},
+                              {"description", "Seconds to wait for the nodes (default 5)"}}}}),
+             g_READS),
+        lifecycle_state);
+    add(tool("list_interfaces", "List interface types",
+             "The installed message, service and action types. Without arguments, how many each "
+             "package has; with package, kind or contains, their names, for describe_interface.",
+             object_schema(
+                 {{"package", property("string", "Only this package's types, such as nav_msgs")},
+                  {"kind",
+                   {{"type", "string"},
+                    {"enum", {"msg", "srv", "action"}},
+                    {"description", "Only messages, services or actions"}}},
+                  {"contains", property("string", "Only types whose name contains this")}}),
+             g_READS),
+        list_interfaces);
 
     if (!options.read_only) {
         add(tool(
@@ -1437,6 +1963,21 @@ RosTools::RosTools(mcp::Server& server, Ros& ros, const Options& options, Spawn 
                                {"node", "parameters"}),
                  g_ACTS),
             set_parameters);
+        add(tool("lifecycle_transition", "Change a lifecycle state",
+                 "Asks a lifecycle (managed) node to take a transition: configure, activate, "
+                 "deactivate, cleanup or shutdown. lifecycle_state shows the ones it can take. This "
+                 "acts "
+                 "on the running system: activating a controller can move a robot.",
+                 object_schema({{"node", property("string", "The node, such as /controller_server")},
+                                {"transition", property("string", "The transition, such as activate")},
+                                {"timeout",
+                                 {{"type", "number"},
+                                  {"minimum", 0.1},
+                                  {"maximum", 300},
+                                  {"description", "Seconds to wait for the node (default 30)"}}}},
+                               {"node", "transition"}),
+                 g_ACTS),
+            lifecycle_transition);
     }
 
     mcp::Resource graph;
@@ -1479,23 +2020,28 @@ std::string server_instructions(const Options& options) {
     std::string text =
         "A running ROS 2 system, seen from a node of its own. Start with list_nodes, list_topics, "
         "list_services and list_actions; node_info and topic_info show who talks to whom and with "
-        "which QoS, and describe_interface shows the fields of any installed message, service or "
-        "action type. echo reads messages, topic_hz measures rates, get_parameters reads a node's "
-        "parameters, and lookup_transform and list_frames read /tf. view_image, view_map and "
-        "view_point_cloud show camera images, maps and point clouds as images. Messages are JSON "
-        "objects with the type's field names; long arrays in returned messages are shortened to "
-        "{length, head}.";
+        "which QoS, list_interfaces and describe_interface show the installed message, service and "
+        "action types, and lifecycle_state the state of managed nodes. echo reads messages, "
+        "topic_hz measures rates, get_parameters reads a node's parameters, and lookup_transform "
+        "and list_frames read /tf. view_image, view_map and view_point_cloud show camera images, "
+        "maps and point clouds as images.";
+    if (options.log_buffer > 0) {
+        text += " get_logs reads what the nodes logged, which often says why something failed.";
+    }
+    text +=
+        " Messages are JSON objects with the type's field names; long arrays in returned messages "
+        "are shortened to {length, head}.";
     if (options.read_only) {
         text +=
-            " This server is read-only: it does not publish, call services, send goals or set "
-            "parameters.";
+            " This server is read-only: it does not publish, call services, send goals, set "
+            "parameters or change lifecycle states.";
         return text;
     }
     text +=
-        " publish, call_service, send_action_goal, cancel_action_goal and set_parameters act on the "
-        "running system, which may move a robot: check the topic, type and values with the user "
-        "before moving real hardware. A goal that takes long can be sent with wait false and followed "
-        "with action_goal_status.";
+        " publish, call_service, send_action_goal, cancel_action_goal, set_parameters and "
+        "lifecycle_transition act on the running system, which may move a robot: check the topic, "
+        "type and values with the user before moving real hardware. A goal that takes long can be "
+        "sent with wait false and followed with action_goal_status.";
     if (const AccessRules access(options.allow, options.deny); access.limited()) {
         text += " " + access.describe();
     }

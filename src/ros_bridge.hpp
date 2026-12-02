@@ -8,6 +8,7 @@
 #include "type_support.hpp"
 
 #include <nlohmann/json.hpp>
+#include <rcl_interfaces/msg/log.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <rclcpp_action/create_generic_client.hpp>
 #include <rclcpp_action/rclcpp_action.hpp>
@@ -38,6 +39,9 @@ class RosError : public std::runtime_error {
    public:
     using std::runtime_error::runtime_error;
 };
+
+/// @p name as a fully qualified ROS name: with a leading slash, and no trailing one.
+std::string qualified_name(const std::string& name);
 
 /// Optional QoS overrides for a subscription or publisher.
 struct QosRequest {
@@ -139,10 +143,17 @@ struct ParameterCall {
     std::shared_future<T> future;
 };
 
+/// A message from /rosout and when it arrived.
+struct LogEntry {
+    std::chrono::steady_clock::time_point received;
+    rcl_interfaces::msg::Log log;
+};
+
 /// Owns the server's node and spins it on a dedicated thread. Requires rclcpp to be initialized.
 class Ros {
    public:
-    Ros(const std::string& node_name, JsonLimits limits);
+    /// Keeps the newest @p log_capacity messages from /rosout; with 0 it does not subscribe.
+    Ros(const std::string& node_name, JsonLimits limits, std::size_t log_capacity = 0);
     ~Ros();
     Ros(const Ros&) = delete;
     Ros& operator=(const Ros&) = delete;
@@ -224,6 +235,35 @@ class Ros {
     ParameterCall<std::vector<rcl_interfaces::msg::SetParametersResult>> set_parameters(
         std::shared_ptr<rclcpp::AsyncParametersClient> client,
         const std::vector<rclcpp::Parameter>& parameters);
+    ParameterCall<std::vector<rcl_interfaces::msg::ParameterDescriptor>> describe_parameters(
+        std::shared_ptr<rclcpp::AsyncParametersClient> client, const std::vector<std::string>& names);
+
+    // Services of known types, such as a lifecycle node's.
+
+    /// A client for @p service of the type @p Service, reused for later calls.
+    template <typename Service>
+    typename rclcpp::Client<Service>::SharedPtr client(const std::string& service) {
+        const std::string name = qualified_name(service);
+        const std::lock_guard lock(mutex_);
+        auto& slot = typed_clients_[name];
+        auto typed = std::dynamic_pointer_cast<rclcpp::Client<Service>>(slot);
+        if (!typed) {
+            typed = node_->create_client<Service>(name);
+            slot = typed;
+        }
+        return typed;
+    }
+
+    /// The nodes that offer the lifecycle services, by fully qualified name.
+    std::vector<std::string> lifecycle_nodes() const;
+
+    // Logs.
+
+    /// The kept /rosout messages, oldest first.
+    std::vector<LogEntry> logs() const;
+    /// How many /rosout messages arrived, including those no longer kept.
+    std::size_t log_count() const;
+    [[nodiscard]] std::size_t log_capacity() const { return log_capacity_; }
 
     // Transforms.
 
@@ -253,12 +293,16 @@ class Ros {
     std::map<std::string, rclcpp::GenericClient::SharedPtr> service_clients_;
     std::map<std::string, rclcpp_action::GenericClient::SharedPtr> action_clients_;
     std::map<std::string, std::shared_ptr<rclcpp::AsyncParametersClient>> parameter_clients_;
+    std::map<std::string, rclcpp::ClientBase::SharedPtr> typed_clients_;
     std::shared_ptr<tf2_ros::Buffer> tf_buffer_;
     std::shared_ptr<tf2_ros::TransformListener> tf_listener_;
-};
 
-/// @p name as a fully qualified ROS name: with a leading slash, and no trailing one.
-std::string qualified_name(const std::string& name);
+    const std::size_t log_capacity_;
+    mutable std::mutex log_mutex_;
+    std::deque<LogEntry> logs_;
+    std::size_t log_count_ = 0;
+    rclcpp::Subscription<rcl_interfaces::msg::Log>::SharedPtr rosout_;
+};
 
 /// A parameter value as JSON: null when it is not set.
 nlohmann::json parameter_json(const rclcpp::ParameterValue& value);

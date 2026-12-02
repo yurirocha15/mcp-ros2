@@ -71,6 +71,8 @@ std::string usage(std::string_view program) {
         << "  --deny=<pattern>           Never let them touch matching names; repeat for more\n"
         << "  --max-array=<n>            Shorten arrays longer than this in returned messages\n"
         << "                             (default: 64)\n"
+        << "  --log-buffer=<n>           /rosout messages kept for get_logs; 0 leaves out\n"
+        << "                             get_logs (default: 1000)\n"
         << "  --discovery-wait=<s>       Seconds after start that graph queries wait for\n"
         << "                             discovery (default: 1.5)\n"
         << "  --resource-wait=<s>        Seconds a topic resource read waits for a message\n"
@@ -127,6 +129,12 @@ ParseResult parse_options(const std::vector<std::string>& args) {
         }
         if (arg == "--read-only") {
             options.read_only = true;
+        } else if (auto value = value_of("--log-buffer=")) {
+            const auto parsed = parse_number<std::size_t>(*value);
+            if (!parsed || *parsed > 100000) {
+                return error("Invalid --log-buffer (0 to 100000): " + std::string(*value));
+            }
+            options.log_buffer = *parsed;
         } else if (auto value = value_of("--node-name=")) {
             if (!is_node_name(*value)) {
                 return error("Invalid --node-name (letters, digits and underscores): " +

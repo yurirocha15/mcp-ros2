@@ -2,8 +2,8 @@
 
 An [MCP](https://modelcontextprotocol.io) server for ROS 2. It lets an AI agent look at a running
 ROS 2 system and act on it: list nodes, topics, services and actions, read and publish messages,
-call services, send action goals, read and set parameters, look up transforms, and see camera
-images, maps and point clouds.
+call services, send action goals, read and set parameters, look up transforms, see camera images,
+maps and point clouds, read logs, and manage lifecycle nodes.
 
 The server is a ROS 2 node written in C++ on rclcpp and the
 [MCP C++ SDK](https://github.com/yurirocha15/mcp-cpp-sdk). It needs nothing else running, such as
@@ -46,25 +46,29 @@ These are calls an MCP client made to the server, with turtlesim running next to
 | `node_info` | What a node publishes, subscribes to, offers and uses. |
 | `topic_info` | Who publishes and subscribes to a topic, with each one's QoS. |
 | `describe_interface` | The fields of a message, service or action type. |
-| `echo` | Waits for the next messages on a topic; `field` picks part of each one. |
+| `list_interfaces` | The installed message, service and action types. |
+| `echo` | Waits for the next messages on one topic or several, or listens for a while; `field` picks part of each one. |
 | `topic_hz` | Message rate, the spread of the time between messages, and bandwidth. |
 | `view_image` | The next camera image, raw, compressed or depth, as an image the agent sees. |
 | `view_map` | An occupancy grid, such as a SLAM map or a costmap, as an image, with its scale and origin. |
 | `view_point_cloud` | A point cloud seen from above, colored by height. |
+| `get_logs` | Messages the nodes logged to `/rosout`, filtered by level, node and text. |
 | `lookup_transform` | A transform from `/tf` and `/tf_static`, with roll, pitch and yaw. |
 | `list_frames` | The coordinate frames heard of. |
-| `get_parameters` | A node's parameters and their values. |
+| `get_parameters` | A node's parameters, their values, and their descriptions and ranges. |
+| `lifecycle_state` | The state of lifecycle nodes and the transitions they can take. |
 | `publish` | Publishes a message, once or several times at a rate. |
 | `call_service` | Calls a service and returns its response. |
 | `send_action_goal` | Sends a goal and waits for the result, reporting feedback as MCP progress. |
 | `action_goal_status` | Follows a goal sent with `wait: false`: status, feedback, and the result. |
 | `cancel_action_goal` | Cancels a goal sent with `wait: false`. |
 | `set_parameters` | Sets a node's parameters. |
+| `lifecycle_transition` | Asks a lifecycle node to configure, activate, deactivate, clean up or shut down. |
 
-`publish`, `call_service`, `send_action_goal`, `cancel_action_goal` and `set_parameters` change the
-running system and can move a robot. Their tool annotations mark them as destructive; `--read-only`
-leaves them out, and `--allow` and `--deny` limit the names they may touch (see
-[Safety](#safety)).
+`publish`, `call_service`, `send_action_goal`, `cancel_action_goal`, `set_parameters` and
+`lifecycle_transition` change the running system and can move a robot. Their tool annotations mark
+them as destructive; `--read-only` leaves them out, and `--allow` and `--deny` limit the names they
+may touch (see [Safety](#safety)).
 
 Long-running calls report progress, and a client can cancel them: a cancelled `echo` returns what
 it received so far, and an action goal still running when its call is cancelled or times out is
@@ -206,6 +210,7 @@ ros2 run mcp_ros2 mcp_ros2 --transport=http --host=0.0.0.0 \
 | `--deny=<pattern>` | none | Never let them touch matching names; repeatable. |
 | `--node-name=<name>` | `mcp_ros2` | The server's node name. |
 | `--max-array=<n>` | 64 | Shorten longer arrays in returned messages. |
+| `--log-buffer=<n>` | 1000 | `/rosout` messages kept for `get_logs`; 0 leaves out `get_logs`. |
 | `--discovery-wait=<s>` | 1.5 | Seconds after start that graph queries wait for discovery. |
 | `--resource-wait=<s>` | 3 | Seconds a topic resource read waits for a message. |
 | `--notify-interval=<s>` | 1 | Least seconds between notices of new messages on a subscribed topic. |
@@ -232,10 +237,10 @@ agent proposes, and keep the robot's own safety layers (velocity limits, emergen
 
 `--allow` and `--deny` limit what the tools that act may touch: the topics `publish` publishes on,
 the services `call_service` calls, the actions `send_action_goal` and `cancel_action_goal` use, and
-the nodes `set_parameters` changes. Patterns are fully qualified ROS names, in which `*` matches
-within one part of a name and `**` across parts. A name may be used when it matches an `--allow`
-pattern, or none is given, and no `--deny` pattern. Reading is not limited. For example, to let an
-agent drive one robot's base and nothing else:
+the nodes `set_parameters` and `lifecycle_transition` change. Patterns are fully qualified ROS names,
+in which `*` matches within one part of a name and `**` across parts. A name may be used when it
+matches an `--allow` pattern, or none is given, and no `--deny` pattern. Reading is not limited.
+For example, to let an agent drive one robot's base and nothing else:
 
 ```sh
 ros2 run mcp_ros2 mcp_ros2 --allow=/robot1/cmd_vel --allow=/robot1/navigate_to_pose

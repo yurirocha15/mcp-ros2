@@ -127,7 +127,7 @@ int run(const mcp_ros2::Options& options) {
 
     // Destruction runs in reverse order: tools (and their subscriptions), server, handler thread,
     // then the node and its spin thread.
-    mcp_ros2::Ros ros(options.node_name, mcp_ros2::JsonLimits{options.max_array});
+    mcp_ros2::Ros ros(options.node_name, mcp_ros2::JsonLimits{options.max_array}, options.log_buffer);
 
     // Handlers are coroutines that poll for the node thread's results on timers, so one runtime
     // thread serves all of them.

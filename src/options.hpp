@@ -33,6 +33,8 @@ struct Options {
     /// Allow and deny patterns for AccessRules.
     std::vector<std::string> allow;
     std::vector<std::string> deny;
+    /// How many /rosout messages get_logs keeps; 0 turns it off.
+    std::size_t log_buffer = 1000;
 
     /// Seconds after node start during which graph queries wait for discovery.
     double discovery_wait = 1.5;
