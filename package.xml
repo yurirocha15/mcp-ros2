@@ -42,8 +42,13 @@
   <depend>tf2_ros</depend>
   <depend>zlib</depend>
 
+  <!-- The launch and run tools start programs with the ros2 command. -->
+  <exec_depend>ros2launch</exec_depend>
+  <exec_depend>ros2run</exec_depend>
+
   <test_depend>ament_cmake_gtest</test_depend>
   <test_depend>example_interfaces</test_depend>
+  <test_depend>launch</test_depend>
   <test_depend>rclcpp_lifecycle</test_depend>
   <test_depend>std_msgs</test_depend>
   <test_depend>test_msgs</test_depend>

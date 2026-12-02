@@ -47,10 +47,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <limits>
 #include <mutex>
 #include <numbers>
 #include <optional>
+#include <random>
 #include <string>
 #include <thread>
 #include <utility>
@@ -328,6 +330,93 @@ bool wait_for(Ready ready, std::chrono::seconds timeout = 10s) {
         std::this_thread::sleep_for(100ms);
     }
     return true;
+}
+
+/// Sets @p name to @p value, or removes it when there is no value.
+void set_variable(const char* name, const std::optional<std::string>& value) {
+#ifdef _WIN32
+    // An empty value removes the variable.
+    _putenv_s(name, value.value_or("").c_str());
+#else
+    if (value) {
+        ::setenv(name, value->c_str(), 1);
+    } else {
+        ::unsetenv(name);
+    }
+#endif
+}
+
+/// A package for the launch and run tools, installed under a temporary prefix that
+/// AMENT_PREFIX_PATH names while it exists: the test program as an executable, and a launch file
+/// that starts the program and leaves it waiting.
+class FakePackage {
+   public:
+    static constexpr const char* g_NAME = "mcp_ros2_test_pkg";
+
+    FakePackage()
+        : prefix_(std::filesystem::temp_directory_path() /
+                  ("mcp_ros2_test_pkg_" + std::to_string(std::random_device{}()))) {
+        namespace fs = std::filesystem;
+        fs::remove_all(prefix_);
+        const fs::path marker =
+            prefix_ / "share" / "ament_index" / "resource_index" / "packages" / g_NAME;
+        fs::create_directories(marker.parent_path());
+        std::ofstream(marker).close();
+
+        const fs::path program(MCP_ROS2_TEST_PROGRAM);
+        const fs::path lib = prefix_ / "lib" / g_NAME;
+        fs::create_directories(lib);
+        const fs::path installed = lib / program.filename();
+        fs::copy_file(program, installed, fs::copy_options::overwrite_existing);
+#ifndef _WIN32
+        fs::permissions(installed, fs::perms::owner_all);
+#endif
+        const fs::path launch = prefix_ / "share" / g_NAME / "launch";
+        fs::create_directories(launch);
+        std::ofstream(launch / "wait.launch.py")
+            << "from launch import LaunchDescription\n"
+               "from launch.actions import ExecuteProcess\n\n\n"
+               "def generate_launch_description():\n"
+               "    return LaunchDescription(\n"
+               "        [ExecuteProcess(cmd=[r'"
+            << installed.generic_string() << "', 'wait'], output='screen')]\n    )\n";
+
+        if (const char* old = std::getenv("AMENT_PREFIX_PATH"); old != nullptr && *old != '\0') {
+            saved_ = old;
+        }
+#ifdef _WIN32
+        const char separator = ';';
+#else
+        const char separator = ':';
+#endif
+        set_variable("AMENT_PREFIX_PATH",
+                     prefix_.string() + (saved_ ? separator + *saved_ : std::string()));
+    }
+
+    ~FakePackage() {
+        set_variable("AMENT_PREFIX_PATH", saved_);
+        std::error_code error;
+        std::filesystem::remove_all(prefix_, error);
+    }
+
+    FakePackage(const FakePackage&) = delete;
+    FakePackage& operator=(const FakePackage&) = delete;
+
+    /// The name ros2 run takes for the test program.
+    static std::string executable() {
+        return std::filesystem::path(MCP_ROS2_TEST_PROGRAM).stem().string();
+    }
+
+   private:
+    std::filesystem::path prefix_;
+    std::optional<std::string> saved_;
+};
+
+/// Whether a line of @p output contains @p text.
+bool has_output(const json& output, const std::string& text) {
+    return std::any_of(output.begin(), output.end(), [&text](const json& line) {
+        return line.is_string() && line.get<std::string>().find(text) != std::string::npos;
+    });
 }
 
 /// A child process, stopped on destruction.
@@ -898,6 +987,93 @@ TEST_F(ServerTest, ListsInterfaceTypes) {
                               "geometry_msgs/msg/TwistStamped"));
     EXPECT_NE(call_error("list_interfaces", {{"package", "no_such_pkg"}}).find("has no interfaces"),
               std::string::npos);
+}
+
+TEST_F(ServerTest, StartsProgramsOnlyWhenAllowed) {
+    const std::vector<std::string> starting{"list_launchables", "launch", "run", "list_processes",
+                                            "stop_process"};
+    connect();
+    for (const auto& name : starting) {
+        EXPECT_FALSE(has_tool(name)) << name;
+    }
+    connect({"--allow-launch", "--read-only"});
+    for (const auto& name : starting) {
+        EXPECT_FALSE(has_tool(name)) << name;
+    }
+    connect({"--allow-launch"});
+    for (const auto& name : starting) {
+        EXPECT_TRUE(has_tool(name)) << name;
+    }
+}
+
+TEST_F(ServerTest, RunsLaunchesAndStopsPrograms) {
+    const FakePackage package;
+    connect({"--allow-launch"});
+    const std::string name = FakePackage::g_NAME;
+    const json listed = call("list_launchables", {{"package", name}});
+    EXPECT_EQ(listed["executables"], json({FakePackage::executable()}));
+    EXPECT_EQ(listed["launch_files"], json({"wait.launch.py"}));
+    EXPECT_TRUE(call("list_launchables", {{"contains", "mcp_ros2_test"}})["packages"].contains(name));
+
+    const json ran = call("run", {{"package", name},
+                                  {"executable", FakePackage::executable()},
+                                  {"arguments", {"hello", "world"}},
+                                  {"watch", 30}});
+    EXPECT_EQ(ran["status"], "exited") << ran.dump();
+    EXPECT_EQ(ran["exit_code"], 0) << ran.dump();
+    EXPECT_TRUE(has_output(ran["output"], "hello")) << ran.dump();
+    EXPECT_TRUE(has_output(ran["output"], "world")) << ran.dump();
+
+    const json launched = call("launch", {{"package", name}, {"file", "wait.launch.py"}, {"watch", 0}});
+    const std::string id = launched["id"];
+    ASSERT_TRUE(wait_for(
+        [this, &id] { return has_output(call("list_processes", {{"id", id}})["output"], "ready"); },
+        60s))
+        << call("list_processes", {{"id", id}}).dump();
+    EXPECT_EQ(call("list_processes", {{"id", id}})["status"], "running");
+    const json all = call("list_processes")["processes"];
+    ASSERT_EQ(all.size(), 2U);
+    EXPECT_EQ(all[0]["id"], ran["id"]);
+    EXPECT_EQ(all[1]["file"], "wait.launch.py");
+
+    const json stopped = call("stop_process", {{"id", id}});
+    EXPECT_EQ(stopped["status"], "exited") << stopped.dump();
+#ifndef _WIN32
+    EXPECT_EQ(stopped["stopped_by"], "interrupt") << stopped.dump();
+#endif
+    EXPECT_FALSE(stopped.contains("note")) << stopped.dump();
+    EXPECT_EQ(call("stop_process", {{"id", id}})["note"], "It had already exited.");
+
+    EXPECT_NE(call_error("launch", {{"package", name},
+                                    {"file", "wait.launch.py"},
+                                    {"arguments", {{"--launch-prefix", "gdb"}}}})
+                  .find("is not a launch argument name"),
+              std::string::npos);
+    EXPECT_NE(call_error("launch", {{"package", name}, {"file", "missing.launch.py"}})
+                  .find("has no file named missing.launch.py"),
+              std::string::npos);
+    EXPECT_NE(
+        call_error("run", {{"package", name}, {"executable", "nope"}}).find("has no executable nope"),
+        std::string::npos);
+    EXPECT_NE(
+        call_error("run", {{"package", "no_such_pkg"}, {"executable", "x"}}).find("is not installed"),
+        std::string::npos);
+    EXPECT_NE(call_error("stop_process", {{"id", "p99"}}).find("There is no started program p99"),
+              std::string::npos);
+}
+
+TEST_F(ServerTest, AllowLimitsWhatStarts) {
+    const FakePackage package;
+    connect({"--allow-launch", "--allow=/commands"});
+    const std::string name = FakePackage::g_NAME;
+    EXPECT_NE(call_error("launch", {{"package", name}, {"file", "wait.launch.py"}})
+                  .find("may not launch /mcp_ros2_test_pkg"),
+              std::string::npos);
+    EXPECT_NE(call_error("run", {{"package", name}, {"executable", FakePackage::executable()}})
+                  .find("may not run /mcp_ros2_test_pkg"),
+              std::string::npos);
+    // Listing is not limited.
+    EXPECT_EQ(call("list_launchables", {{"package", name}})["launch_files"], json({"wait.launch.py"}));
 }
 
 TEST(HttpsServerTest, ServesHttpsToClientsWithTheToken) {

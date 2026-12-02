@@ -33,6 +33,9 @@ struct Options {
     /// Allow and deny patterns for AccessRules.
     std::vector<std::string> allow;
     std::vector<std::string> deny;
+    /// Adds the tools that start and stop programs (list_launchables, launch, run, list_processes
+    /// and stop_process), unless read_only is set.
+    bool allow_launch = false;
     /// How many /rosout messages get_logs keeps; 0 turns it off.
     std::size_t log_buffer = 1000;
 

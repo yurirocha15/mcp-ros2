@@ -3,7 +3,8 @@
 An [MCP](https://modelcontextprotocol.io) server for ROS 2. It lets an AI agent look at a running
 ROS 2 system and act on it: list nodes, topics, services and actions, read and publish messages,
 call services, send action goals, read and set parameters, look up transforms, see camera images,
-maps and point clouds, read logs, and manage lifecycle nodes.
+maps and point clouds, read logs, and manage lifecycle nodes. On request, it also starts and stops
+launch files and executables.
 
 The server is a ROS 2 node written in C++ on rclcpp and the
 [MCP C++ SDK](https://github.com/yurirocha15/mcp-cpp-sdk). It needs nothing else running, such as
@@ -69,6 +70,16 @@ These are calls an MCP client made to the server, with turtlesim running next to
 `lifecycle_transition` change the running system and can move a robot. Their tool annotations mark
 them as destructive; `--read-only` leaves them out, and `--allow` and `--deny` limit the names they
 may touch (see [Safety](#safety)).
+
+With `--allow-launch`, the server also has tools that start and stop programs:
+
+| Tool | What it does |
+| --- | --- |
+| `list_launchables` | The executables and launch files of the installed packages. |
+| `launch` | Starts `ros2 launch` with a package's launch file and keeps it running. |
+| `run` | Starts `ros2 run` with a package's executable and keeps it running. |
+| `list_processes` | The programs started: whether they still run, their exit code and their newest output. |
+| `stop_process` | Stops a started program and the processes it started, as Ctrl-C does, then forcibly. |
 
 Long-running calls report progress, and a client can cancel them: a cancelled `echo` returns what
 it received so far, and an action goal still running when its call is cancelled or times out is
@@ -206,6 +217,7 @@ ros2 run mcp_ros2 mcp_ros2 --transport=http --host=0.0.0.0 \
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `--read-only` | off | Leave out the tools that change the system, and `action_goal_status`. |
+| `--allow-launch` | off | Add the tools that start and stop programs (see [Safety](#safety)). |
 | `--allow=<pattern>` | any name | Let the tools that act touch only matching names; repeatable. |
 | `--deny=<pattern>` | none | Never let them touch matching names; repeatable. |
 | `--node-name=<name>` | `mcp_ros2` | The server's node name. |
@@ -236,11 +248,12 @@ service, and change parameters. Start with `--read-only` on real hardware, check
 agent proposes, and keep the robot's own safety layers (velocity limits, emergency stops) in place.
 
 `--allow` and `--deny` limit what the tools that act may touch: the topics `publish` publishes on,
-the services `call_service` calls, the actions `send_action_goal` and `cancel_action_goal` use, and
-the nodes `set_parameters` and `lifecycle_transition` change. Patterns are fully qualified ROS names,
-in which `*` matches within one part of a name and `**` across parts. A name may be used when it
-matches an `--allow` pattern, or none is given, and no `--deny` pattern. Reading is not limited.
-For example, to let an agent drive one robot's base and nothing else:
+the services `call_service` calls, the actions `send_action_goal` and `cancel_action_goal` use, the
+nodes `set_parameters` and `lifecycle_transition` change, and the packages whose programs `launch`,
+`run` and `stop_process` start and stop, named as `/<package>`. Patterns are fully qualified ROS
+names, in which `*` matches within one part of a name and `**` across parts. A name may be used
+when it matches an `--allow` pattern, or none is given, and no `--deny` pattern. Reading is not
+limited. For example, to let an agent drive one robot's base and nothing else:
 
 ```sh
 ros2 run mcp_ros2 mcp_ros2 --allow=/robot1/cmd_vel --allow=/robot1/navigate_to_pose
@@ -248,6 +261,13 @@ ros2 run mcp_ros2 mcp_ros2 --allow=/robot1/cmd_vel --allow=/robot1/navigate_to_p
 
 The server's instructions tell the agent the rules, and a call outside them fails with a message
 that names them.
+
+`--allow-launch` lets an agent start programs: a launch file or an executable of an installed
+package, by name, with the arguments the agent gives. These can do anything a program can, such as
+start drivers and controllers, so the option is off by default and `--read-only` leaves these tools
+out even with it; `--allow=/turtlesim`, for example, limits them to one package. A started program
+runs in a process group of its own (a job object on Windows), so `stop_process` stops it together
+with the nodes it started, and the server stops what is left when it exits.
 
 ## How it works
 

@@ -69,6 +69,9 @@ std::string usage(std::string_view program) {
         << "                             matching names; repeat for more. * matches within a\n"
         << "                             part of a name, ** across parts: /robot1/**\n"
         << "  --deny=<pattern>           Never let them touch matching names; repeat for more\n"
+        << "  --allow-launch             Add tools that start programs with ros2 launch and\n"
+        << "                             ros2 run, and stop them; --allow and --deny patterns\n"
+        << "                             then also apply to package names, as /package\n"
         << "  --max-array=<n>            Shorten arrays longer than this in returned messages\n"
         << "                             (default: 64)\n"
         << "  --log-buffer=<n>           /rosout messages kept for get_logs; 0 leaves out\n"
@@ -129,6 +132,8 @@ ParseResult parse_options(const std::vector<std::string>& args) {
         }
         if (arg == "--read-only") {
             options.read_only = true;
+        } else if (arg == "--allow-launch") {
+            options.allow_launch = true;
         } else if (auto value = value_of("--log-buffer=")) {
             const auto parsed = parse_number<std::size_t>(*value);
             if (!parsed || *parsed > 100000) {

@@ -9,3 +9,4 @@ Forthcoming
 * Camera images, maps and point clouds as images.
 * Logs from ``/rosout``, lifecycle states and transitions, parameter descriptions, a list of
   interface types, and several topics or a time window in ``echo``.
+* With ``--allow-launch``, tools that start launch files and executables and stop them.

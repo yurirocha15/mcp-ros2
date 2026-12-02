@@ -3,6 +3,7 @@
 #include "access.hpp"
 #include "image.hpp"
 #include "packages.hpp"
+#include "processes.hpp"
 
 #include <lifecycle_msgs/srv/change_state.hpp>
 #include <lifecycle_msgs/srv/get_available_transitions.hpp>
@@ -24,6 +25,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace mcp_ros2 {
@@ -39,6 +41,11 @@ constexpr std::size_t g_MAX_GOALS = 100;
 constexpr std::size_t g_HZ_SAMPLES = 200000;
 constexpr std::size_t g_PROGRESS_TEXT = 200;
 constexpr std::size_t g_MAX_ECHO_TOPICS = 20;
+/// At most this many started programs run at once; at most g_KEPT_PROCESSES are listed.
+constexpr std::size_t g_MAX_RUNNING = 16;
+constexpr std::size_t g_KEPT_PROCESSES = 32;
+/// Above this many names, list_launchables without a filter returns counts per package.
+constexpr std::size_t g_LAUNCHABLES_SHOWN = 300;
 constexpr std::size_t g_INTERFACES_SHOWN = 500;
 
 const std::string g_GRAPH_URI = "ros://graph";
@@ -336,8 +343,8 @@ json image_result(const EncodedImage& image, const json& details) {
 
 }  // namespace
 
-/// State shared by the tool handlers: the ROS bridge, the access rules, and the goals sent with
-/// wait=false.
+/// State shared by the tool handlers: the ROS bridge, the access rules, the goals sent with
+/// wait=false and the programs started.
 struct RosTools::Shared {
     struct Goal {
         std::string action;
@@ -346,8 +353,91 @@ struct RosTools::Shared {
         Clock::time_point sent;
     };
 
+    /// A program started with launch or run.
+    struct Started {
+        std::string id;
+        std::string kind;  ///< "launch" or "run".
+        std::string package;
+        std::string target;  ///< The launch file or executable.
+        std::vector<std::string> command;
+        Clock::time_point started;
+        std::shared_ptr<Process> process;
+    };
+
     Shared(Ros& ros_ref, const Options& options)
         : ros(ros_ref), access(options.allow, options.deny), discovery_wait(options.discovery_wait) {}
+
+    /// Throws when g_MAX_RUNNING started programs are still running.
+    void check_room() {
+        const std::lock_guard lock(mutex_);
+        const auto running = std::count_if(processes_.begin(), processes_.end(),
+                                           [](const Started& kept) { return kept.process->alive(); });
+        if (static_cast<std::size_t>(running) >= g_MAX_RUNNING) {
+            throw std::invalid_argument("Already " + std::to_string(g_MAX_RUNNING) +
+                                        " started programs are running; stop_process stops one");
+        }
+    }
+
+    /// Keeps @p started under a new ID, which it returns. Past g_KEPT_PROCESSES, the oldest
+    /// program that has ended is dropped.
+    std::string add_process(Started started) {
+        const std::lock_guard lock(mutex_);
+        started.id = "p" + std::to_string(++process_count_);
+        if (processes_.size() >= g_KEPT_PROCESSES) {
+            const auto ended = std::find_if(processes_.begin(), processes_.end(),
+                                            [](const Started& kept) { return !kept.process->alive(); });
+            if (ended != processes_.end()) {
+                processes_.erase(ended);
+            }
+        }
+        processes_.push_back(started);
+        return started.id;
+    }
+
+    std::optional<Started> process(const std::string& id) {
+        const std::lock_guard lock(mutex_);
+        for (const Started& kept : processes_) {
+            if (kept.id == id) {
+                return kept;
+            }
+        }
+        return std::nullopt;
+    }
+
+    std::vector<Started> processes() {
+        const std::lock_guard lock(mutex_);
+        return {processes_.begin(), processes_.end()};
+    }
+
+    /// Stops every started program, as stop_process does, and waits for them; at shutdown.
+    void stop_processes() {
+        std::deque<Started> all;
+        {
+            const std::lock_guard lock(mutex_);
+            all.swap(processes_);
+        }
+        const auto wait = [&all](std::chrono::milliseconds limit) {
+            const auto deadline = Clock::now() + limit;
+            while (Clock::now() < deadline &&
+                   std::any_of(all.begin(), all.end(),
+                               [](const Started& kept) { return kept.process->alive(); })) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
+        };
+        for (Started& kept : all) {
+            if (kept.process->alive()) {
+                kept.process->interrupt();
+            }
+        }
+        wait(std::chrono::seconds(5));
+        for (Started& kept : all) {
+            if (kept.process->alive()) {
+                kept.process->terminate();
+            }
+        }
+        wait(std::chrono::seconds(2));
+        // Destroying each Process kills what is left.
+    }
 
     /// Stores @p goal for lookup by ID. At g_MAX_GOALS, the oldest finished goal is dropped, or the
     /// oldest goal if none has finished; a dropped goal keeps running.
@@ -383,6 +473,8 @@ struct RosTools::Shared {
    private:
     std::mutex mutex_;
     std::deque<Goal> goals_;
+    std::deque<Started> processes_;
+    std::size_t process_count_ = 0;
 };
 
 namespace {
@@ -1375,6 +1467,206 @@ mcp::Task<json> list_interfaces(mcp::Context& /*ctx*/, Tools /*tools*/, json arg
     co_return out;
 }
 
+// Started programs.
+
+json launchables_json(const Launchables& found) {
+    return json{{"executables", found.executables}, {"launch_files", found.launch_files}};
+}
+
+mcp::Task<json> list_launchables(mcp::Context& /*ctx*/, Tools /*tools*/, json args) {
+    if (const auto package = string_arg(args, "package"); package && !package->empty()) {
+        json out = launchables_json(launchables_of(*package));
+        out["package"] = *package;
+        co_return out;
+    }
+    const auto contains = string_arg(args, "contains");
+    const std::string wanted = contains ? lower(*contains) : std::string();
+    const auto matches = [&wanted](const std::string& name) {
+        return lower(name).find(wanted) != std::string::npos;
+    };
+    std::map<std::string, Launchables> shown;
+    std::size_t names = 0;
+    for (auto& [package, found] : installed_launchables()) {
+        if (!wanted.empty() && !matches(package)) {
+            // Keep only the names that match.
+            std::erase_if(found.executables, [&](const std::string& name) { return !matches(name); });
+            std::erase_if(found.launch_files, [&](const std::string& name) { return !matches(name); });
+            if (found.executables.empty() && found.launch_files.empty()) {
+                continue;
+            }
+        }
+        names += found.executables.size() + found.launch_files.size();
+        shown[package] = std::move(found);
+    }
+    json packages = json::object();
+    if (wanted.empty() && names > g_LAUNCHABLES_SHOWN) {
+        for (const auto& [package, found] : shown) {
+            packages[package] = {{"executables", found.executables.size()},
+                                 {"launch_files", found.launch_files.size()}};
+        }
+        co_return json{{"packages", std::move(packages)},
+                       {"note", "Counts per package; package or contains list the names."}};
+    }
+    for (const auto& [package, found] : shown) {
+        packages[package] = launchables_json(found);
+    }
+    json out{{"packages", std::move(packages)}};
+    if (shown.empty()) {
+        out["note"] = contains ? "Nothing matches " + *contains + "."
+                               : std::string("No installed package has executables or launch files.");
+    }
+    co_return out;
+}
+
+json process_json(const RosTools::Shared::Started& started, std::size_t lines) {
+    Process& process = *started.process;
+    const bool running = process.running();
+    const bool alive = process.alive();
+    json out{
+        {"id", started.id},
+        {"kind", started.kind},
+        {"package", started.package},
+        {started.kind == "launch" ? "file" : "executable", started.target},
+        {"command", joined(started.command, " ")},
+        {"pid", process.pid()},
+        {"status",
+         running ? "running" : (alive ? "exited, with processes it started still running" : "exited")},
+        {"started_seconds_ago",
+         rounded(std::chrono::duration<double>(Clock::now() - started.started).count(), 1)},
+        {"output_lines", process.output_count()}};
+    if (const auto code = process.exit_code()) {
+        out["exit_code"] = *code;
+    }
+    out["output"] = process.output(lines);
+    return out;
+}
+
+mcp::Task<json> start_program(mcp::Context& ctx, Tools tools, std::string kind, std::string package,
+                              std::string target, std::vector<std::string> command, double watch) {
+    tools->check_room();
+    RosTools::Shared::Started started{{},
+                                      std::move(kind),
+                                      std::move(package),
+                                      std::move(target),
+                                      command,
+                                      Clock::now(),
+                                      std::make_shared<Process>(command)};
+    started.id = tools->add_process(started);
+    // Watch it for a moment, so that a program that fails at once shows why.
+    Process& process = *started.process;
+    co_await wait_until(ctx, Clock::now() + seconds(watch), [&process] { return !process.running(); });
+    if (!process.running()) {
+        // Its last output may still be in the pipe; processes it started can keep that open.
+        co_await wait_until(ctx, Clock::now() + std::chrono::milliseconds(500),
+                            [&process] { return process.output_ended(); });
+    }
+    json out = process_json(started, 20);
+    out["note"] =
+        process.running()
+            ? std::string("It runs on: list_processes shows its output, and stop_process stops it.")
+            : std::string("It has exited already; its output says why.");
+    co_return out;
+}
+
+mcp::Task<json> launch(mcp::Context& ctx, Tools tools, json args) {
+    const std::string package = required_string(args, "package");
+    const std::string file = required_string(args, "file");
+    tools->access.check("launch", "/" + package);
+    check_launch_file(package, file);
+    std::vector<std::string> command{"ros2", "launch", package, file};
+    if (const auto it = args.find("arguments"); it != args.end() && it->is_object()) {
+        for (const auto& [name, value] : it->items()) {
+            // A name starting with '-' would reach ros2 launch as an option of its own.
+            if (name.empty() || name.front() == '-' || name.find_first_of(" :=") != std::string::npos) {
+                throw std::invalid_argument("'" + name + "' is not a launch argument name");
+            }
+            command.push_back(name +
+                              ":=" + (value.is_string() ? value.get<std::string>() : value.dump()));
+        }
+    }
+    const double watch = number_arg(args, "watch", 0, 60).value_or(3);
+    co_return co_await start_program(ctx, tools, "launch", package, file, std::move(command), watch);
+}
+
+mcp::Task<json> run_executable(mcp::Context& ctx, Tools tools, json args) {
+    const std::string package = required_string(args, "package");
+    const std::string executable = required_string(args, "executable");
+    tools->access.check("run", "/" + package);
+    check_executable(package, executable);
+    std::vector<std::string> command{"ros2", "run", package, executable};
+    if (const auto it = args.find("arguments"); it != args.end() && it->is_array()) {
+        for (const json& arg : *it) {
+            if (!arg.is_string()) {
+                throw std::invalid_argument("arguments are strings, such as \"--ros-args\"");
+            }
+            command.push_back(arg.get<std::string>());
+        }
+    }
+    const double watch = number_arg(args, "watch", 0, 60).value_or(3);
+    co_return co_await start_program(ctx, tools, "run", package, executable, std::move(command), watch);
+}
+
+RosTools::Shared::Started started_program(RosTools::Shared& tools, const std::string& id) {
+    auto started = tools.process(id);
+    if (!started) {
+        throw std::invalid_argument("There is no started program " + id +
+                                    "; list_processes lists them");
+    }
+    return std::move(*started);
+}
+
+mcp::Task<json> list_processes(mcp::Context& /*ctx*/, Tools tools, json args) {
+    if (const auto id = string_arg(args, "id"); id && !id->empty()) {
+        const std::size_t lines = count_arg(args, "lines", 0, 500).value_or(50);
+        co_return process_json(started_program(*tools, *id), lines);
+    }
+    const std::size_t lines = count_arg(args, "lines", 0, 500).value_or(5);
+    json processes = json::array();
+    for (const auto& started : tools->processes()) {
+        processes.push_back(process_json(started, lines));
+    }
+    co_return json{{"processes", std::move(processes)}};
+}
+
+mcp::Task<json> stop_process(mcp::Context& ctx, Tools tools, json args) {
+    const auto started = started_program(*tools, required_string(args, "id"));
+    tools->access.check("stop programs of", "/" + started.package);
+    const double timeout = number_arg(args, "timeout", 1, 120).value_or(10);
+    Process& process = *started.process;
+    if (!process.alive()) {
+        json out = process_json(started, 20);
+        out["note"] = "It had already exited.";
+        co_return out;
+    }
+    // Ctrl-C first, as in a terminal, then harder ways for what is left.
+    const auto gone = [&process] { return !process.alive(); };
+    std::string how;
+    if (process.interrupt() && co_await wait_until(ctx, Clock::now() + seconds(timeout), gone)) {
+        how = "interrupt";
+    }
+    if (how.empty() && !ctx.is_cancelled()) {
+        process.terminate();
+        if (co_await wait_until(ctx, Clock::now() + std::chrono::seconds(3), gone)) {
+            how = "terminate";
+        }
+    }
+    if (how.empty() && !ctx.is_cancelled()) {
+        process.kill();
+        co_await wait_until(ctx, Clock::now() + std::chrono::seconds(2), gone);
+        how = "kill";
+    }
+    json out = process_json(started, 20);
+    if (!how.empty()) {
+        out["stopped_by"] = how;
+    }
+    if (process.alive()) {
+        out["note"] = ctx.is_cancelled()
+                          ? std::string("The call was cancelled before the program stopped.")
+                          : std::string("Some of its processes are still running.");
+    }
+    co_return out;
+}
+
 }  // namespace
 
 // Resources: ros://graph, and the latest message of each topic as ros://topic{+topic}.
@@ -1980,6 +2272,75 @@ RosTools::RosTools(mcp::Server& server, Ros& ros, const Options& options, Spawn 
             lifecycle_transition);
     }
 
+    if (options.allow_launch && !options.read_only) {
+        const json watch_property{
+            {"type", "number"},
+            {"minimum", 0},
+            {"maximum", 60},
+            {"description", "Seconds to watch the program before returning (default 3)"}};
+        add(tool("list_launchables", "List what can be started",
+                 "The executables (for run) and launch files (for launch) of the installed packages. "
+                 "Without arguments, all of them, or counts per package when there are many.",
+                 object_schema(
+                     {{"package", property("string", "Only this package, such as nav2_bringup")},
+                      {"contains", property("string", "Only names containing this")}}),
+                 g_READS),
+            list_launchables);
+        add(tool("launch", "Start a launch file",
+                 "Starts ros2 launch with a package's launch file, and keeps it running. Returns its "
+                 "first output; list_processes shows more, and stop_process stops it with the nodes it "
+                 "started. This acts on the running system: launching drivers or controllers can move "
+                 "a robot.",
+                 object_schema({{"package", property("string", "The package, such as nav2_bringup")},
+                                {"file", property("string",
+                                                  "The launch file's name, such as "
+                                                  "navigation_launch.py")},
+                                {"arguments", property("object",
+                                                       "Launch arguments, such as "
+                                                       "{\"use_sim_time\": \"true\"}")},
+                                {"watch", watch_property}},
+                               {"package", "file"}),
+                 g_ACTS),
+            launch);
+        add(tool("run", "Start an executable",
+                 "Starts ros2 run with a package's executable, and keeps it running. Returns its first "
+                 "output; list_processes shows more, and stop_process stops it. This acts on the "
+                 "running system.",
+                 object_schema(
+                     {{"package", property("string", "The package, such as turtlesim")},
+                      {"executable", property("string", "The executable, such as turtlesim_node")},
+                      {"arguments", string_list_property("Command-line arguments, such as "
+                                                         "[\"--ros-args\", \"-p\", \"rate:=5\"]")},
+                      {"watch", watch_property}},
+                     {"package", "executable"}),
+                 g_ACTS),
+            run_executable);
+        add(tool(
+                "list_processes", "List started programs",
+                "The programs started with launch and run: whether they still run, their exit code and "
+                "their newest output lines.",
+                object_schema({{"id", property("string", "One program's id, for more of its output")},
+                               {"lines",
+                                {{"type", "integer"},
+                                 {"minimum", 0},
+                                 {"maximum", 500},
+                                 {"description", "Output lines of each (default 5, or 50 with id)"}}}}),
+                g_READS),
+            list_processes);
+        add(tool("stop_process", "Stop a started program",
+                 "Stops a program started with launch or run, and the processes it started: first as "
+                 "Ctrl-C does, which lets ROS nodes shut down cleanly, then forcibly after timeout.",
+                 object_schema({{"id", property("string", "The id launch or run returned")},
+                                {"timeout",
+                                 {{"type", "number"},
+                                  {"minimum", 1},
+                                  {"maximum", 120},
+                                  {"description", "Seconds to wait for a clean stop (default 10)"}}}},
+                               {"id"}),
+                 g_ACTS),
+            stop_process);
+    }
+
     mcp::Resource graph;
     graph.uri = g_GRAPH_URI;
     graph.name = "ROS graph";
@@ -2014,7 +2375,10 @@ RosTools::RosTools(mcp::Server& server, Ros& ros, const Options& options, Spawn 
     server.capabilities().resources->subscribe = true;
 }
 
-RosTools::~RosTools() { watches_->close(); }
+RosTools::~RosTools() {
+    watches_->close();
+    shared_->stop_processes();
+}
 
 std::string server_instructions(const Options& options) {
     std::string text =
@@ -2034,7 +2398,7 @@ std::string server_instructions(const Options& options) {
     if (options.read_only) {
         text +=
             " This server is read-only: it does not publish, call services, send goals, set "
-            "parameters or change lifecycle states.";
+            "parameters, change lifecycle states or start programs.";
         return text;
     }
     text +=
@@ -2042,6 +2406,12 @@ std::string server_instructions(const Options& options) {
         "lifecycle_transition act on the running system, which may move a robot: check the topic, "
         "type and values with the user before moving real hardware. A goal that takes long can be "
         "sent with wait false and followed with action_goal_status.";
+    if (options.allow_launch) {
+        text +=
+            " launch and run start programs from the installed packages, which list_launchables "
+            "lists; list_processes shows their output and stop_process stops them. Check with the "
+            "user before starting drivers or controllers.";
+    }
     if (const AccessRules access(options.allow, options.deny); access.limited()) {
         text += " " + access.describe();
     }

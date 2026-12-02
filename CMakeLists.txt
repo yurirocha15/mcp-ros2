@@ -90,6 +90,7 @@ add_library(
   src/message_json.cpp
   src/options.cpp
   src/packages.cpp
+  src/processes.cpp
   src/ros_bridge.cpp
   src/server.cpp
   src/type_support.cpp)
