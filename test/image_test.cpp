@@ -129,10 +129,10 @@ TEST(ImageTest, EncodesBase64) {
 
 TEST(ImageTest, ShrinksByAveraging) {
     const Picture picture{4, 2, 1, {0, 0, 100, 200, 0, 0, 100, 200}};
-    const Picture small = mcp_ros2::shrink(picture, 2);
-    EXPECT_EQ(small.width, 2U);
-    EXPECT_EQ(small.height, 1U);
-    EXPECT_EQ(small.pixels, (std::vector<std::uint8_t>{0, 150}));
+    const Picture shrunk = mcp_ros2::shrink(picture, 2);
+    EXPECT_EQ(shrunk.width, 2U);
+    EXPECT_EQ(shrunk.height, 1U);
+    EXPECT_EQ(shrunk.pixels, (std::vector<std::uint8_t>{0, 150}));
     EXPECT_EQ(mcp_ros2::shrink(picture, 4).pixels, picture.pixels);
 }
 
@@ -250,10 +250,10 @@ TEST(ImageTest, DrawsMapsWithYUp) {
     wide.info.resolution = 1.0F;
     wide.data = {0, 100, -1, -1};
     json scaled;
-    const Picture small = mcp_ros2::map_picture(wide, 2, scaled);
-    EXPECT_EQ(small.width, 2U);
-    EXPECT_EQ(pixel(small, 0, 0), (std::vector<std::uint8_t>{0, 0, 0}));
-    EXPECT_EQ(pixel(small, 1, 0), (std::vector<std::uint8_t>{160, 180, 210}));
+    const Picture shrunk = mcp_ros2::map_picture(wide, 2, scaled);
+    EXPECT_EQ(shrunk.width, 2U);
+    EXPECT_EQ(pixel(shrunk, 0, 0), (std::vector<std::uint8_t>{0, 0, 0}));
+    EXPECT_EQ(pixel(shrunk, 1, 0), (std::vector<std::uint8_t>{160, 180, 210}));
     EXPECT_EQ(scaled["meters_per_pixel"], 2.0);
 }
 

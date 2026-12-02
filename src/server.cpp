@@ -28,6 +28,12 @@
 #include <thread>
 #include <vector>
 
+// On Windows, the headers above bring in windows.h, whose ERROR macro hides the /rosout level
+// rcl_interfaces::msg::Log::ERROR. This file uses no Windows API.
+#ifdef ERROR
+#undef ERROR
+#endif
+
 namespace mcp_ros2 {
 
 namespace {
