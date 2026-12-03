@@ -4,6 +4,7 @@
 // goals, parameters and transforms, for any installed interface type. Operations that depend on
 // another node return a handle (ServiceCall, ActionGoal, ParameterCall) that the caller polls.
 
+#include "diagnosis.hpp"
 #include "message_json.hpp"
 #include "type_support.hpp"
 
@@ -177,6 +178,8 @@ class Ros {
     nlohmann::json actions() const;
     nlohmann::json node_info(const std::string& node) const;
     nlohmann::json topic_info(const std::string& topic) const;
+    /// The nodes, topics and services, with what each node uses and each topic's QoS.
+    Graph graph() const;
     /// The fields of a message, service or action type.
     nlohmann::json describe_interface(const std::string& type);
 
@@ -273,6 +276,9 @@ class Ros {
     std::optional<nlohmann::json> transform(const std::string& target, const std::string& source);
     /// Frames received on /tf and /tf_static so far.
     std::vector<std::string> frames();
+    /// The frames heard of, with their parents, rates and newest stamps, as tf2's
+    /// allFramesAsYAML() describes them at the current time.
+    std::string frames_yaml();
 
    private:
     rclcpp::QoS subscription_qos(const std::string& topic, std::size_t depth,

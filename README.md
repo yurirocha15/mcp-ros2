@@ -46,6 +46,7 @@ These are calls an MCP client made to the server, with turtlesim running next to
 | `list_actions` | Actions with their types. |
 | `node_info` | What a node publishes, subscribes to, offers and uses. |
 | `topic_info` | Who publishes and subscribes to a topic, with each one's QoS. |
+| `view_graph` | The nodes and the topics between them, and optionally the services, as a Mermaid flowchart. |
 | `describe_interface` | The fields of a message, service or action type. |
 | `list_interfaces` | The installed message, service and action types. |
 | `echo` | Waits for the next messages on one topic or several, or listens for a while; `field` picks part of each one. |
@@ -54,8 +55,10 @@ These are calls an MCP client made to the server, with turtlesim running next to
 | `view_map` | An occupancy grid, such as a SLAM map or a costmap, as an image, with its scale and origin. |
 | `view_point_cloud` | A point cloud seen from above, colored by height. |
 | `get_logs` | Messages the nodes logged to `/rosout`, filtered by level, node and text. |
+| `doctor` | Looks for common problems at once: duplicate node names, QoS that keeps a subscription from hearing a publisher, clients without a server, separate or stale TF trees, inactive lifecycle nodes, diagnostics that are not ok, and errors logged while the server runs. |
+| `get_diagnostics` | The newest status of each component on `/diagnostics_agg` or `/diagnostics`, most urgent first. |
 | `lookup_transform` | A transform from `/tf` and `/tf_static`, with roll, pitch and yaw. |
-| `list_frames` | The coordinate frames heard of. |
+| `tf_tree` | The coordinate frames as a tree: each frame's parent, and the rate and age of its transforms. |
 | `get_parameters` | A node's parameters, their values, and their descriptions and ranges. |
 | `lifecycle_state` | The state of lifecycle nodes and the transitions they can take. |
 | `publish` | Publishes a message, once or several times at a rate. |

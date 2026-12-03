@@ -20,20 +20,6 @@ using nlohmann::json;
 
 namespace {
 
-/// Whether a segment of @p name starts with an underscore. Such names are hidden by convention;
-/// the topics and services that implement actions use them.
-bool is_hidden(const std::string& name) {
-    return name.starts_with("_") || name.find("/_") != std::string::npos;
-}
-
-/// Whether @p types are those of the standard per-node parameter and type description services.
-bool is_node_service(const std::vector<std::string>& types) {
-    return !types.empty() && std::all_of(types.begin(), types.end(), [](const std::string& type) {
-        return type.starts_with("rcl_interfaces/srv/") ||
-               type.starts_with("type_description_interfaces/srv/");
-    });
-}
-
 std::string join_name(const std::string& space, const std::string& name) {
     return space.empty() || space == "/" ? "/" + name : space + "/" + name;
 }
@@ -57,6 +43,24 @@ std::map<std::string, std::vector<std::string>> take_names(rcl_names_and_types_t
         rcl_reset_error();
     }
     return out;
+}
+
+using ActionQuery = rcl_ret_t (*)(const rcl_node_t*, rcl_allocator_t*, const char*, const char*,
+                                  rcl_names_and_types_t*);
+
+/// The actions that the node @p name in @p space serves or uses, as @p query lists them; none
+/// when the query fails.
+std::map<std::string, std::vector<std::string>> node_actions(rclcpp::Node& node, ActionQuery query,
+                                                             const std::string& name,
+                                                             const std::string& space) {
+    rcl_allocator_t allocator = rcl_get_default_allocator();
+    rcl_names_and_types_t names = rcl_get_zero_initialized_names_and_types();
+    if (query(node.get_node_base_interface()->get_rcl_node_handle(), &allocator, name.c_str(),
+              space.c_str(), &names) != RCL_RET_OK) {
+        rcl_reset_error();
+        return {};
+    }
+    return take_names(names);
 }
 
 json names_json(const std::map<std::string, std::vector<std::string>>& names, bool hidden,
@@ -423,34 +427,81 @@ json Ros::node_info(const std::string& node) const {
                        "started can take a moment to appear.");
     }
     const auto [space, name] = split_node_name(full);
-    const auto graph = node_->get_node_graph_interface();
-    const rcl_node_t* handle = node_->get_node_base_interface()->get_rcl_node_handle();
-    rcl_allocator_t allocator = rcl_get_default_allocator();
-    const auto action_names = [&](auto query) {
-        rcl_names_and_types_t names = rcl_get_zero_initialized_names_and_types();
-        if (query(handle, &allocator, name.c_str(), space.c_str(), &names) != RCL_RET_OK) {
-            rcl_reset_error();
-            return json::array();
-        }
-        return names_json(take_names(names), true, true);
-    };
+    const auto node_graph = node_->get_node_graph_interface();
     try {
         return json{
             {"node", full},
             {"publishers",
-             names_json(graph->get_publisher_names_and_types_by_node(name, space), false, true)},
+             names_json(node_graph->get_publisher_names_and_types_by_node(name, space), false, true)},
             {"subscribers",
-             names_json(graph->get_subscriber_names_and_types_by_node(name, space), false, true)},
+             names_json(node_graph->get_subscriber_names_and_types_by_node(name, space), false, true)},
             {"services",
-             names_json(graph->get_service_names_and_types_by_node(name, space), false, false)},
+             names_json(node_graph->get_service_names_and_types_by_node(name, space), false, false)},
             {"clients",
-             names_json(graph->get_client_names_and_types_by_node(name, space), false, false)},
-            {"action_servers", action_names(rcl_action_get_server_names_and_types_by_node)},
-            {"action_clients", action_names(rcl_action_get_client_names_and_types_by_node)}};
+             names_json(node_graph->get_client_names_and_types_by_node(name, space), false, false)},
+            {"action_servers",
+             names_json(
+                 node_actions(*node_, rcl_action_get_server_names_and_types_by_node, name, space), true,
+                 true)},
+            {"action_clients",
+             names_json(
+                 node_actions(*node_, rcl_action_get_client_names_and_types_by_node, name, space), true,
+                 true)}};
     } catch (const std::runtime_error& error) {
         // The node can leave between the check and the queries.
         throw RosError("cannot read the interfaces of " + full + ": " + error.what());
     }
+}
+
+Graph Ros::graph() const {
+    Graph out;
+    const std::string self = node_->get_fully_qualified_name();
+    const auto node_graph = node_->get_node_graph_interface();
+    for (const auto& [name, space] : node_graph->get_node_names_and_namespaces()) {
+        if (std::string full = join_name(space, name); full != self) {
+            out.node_names.push_back(std::move(full));
+        }
+    }
+    std::sort(out.node_names.begin(), out.node_names.end());
+
+    for (const auto& full : std::set<std::string>(out.node_names.begin(), out.node_names.end())) {
+        const auto [space, name] = split_node_name(full);
+        NodeUse use;
+        try {
+            use.publishers = node_graph->get_publisher_names_and_types_by_node(name, space);
+            use.subscriptions = node_graph->get_subscriber_names_and_types_by_node(name, space);
+            use.services = node_graph->get_service_names_and_types_by_node(name, space);
+            use.clients = node_graph->get_client_names_and_types_by_node(name, space);
+        } catch (const std::runtime_error&) {
+            // The node left after it was listed.
+            continue;
+        }
+        use.action_servers =
+            node_actions(*node_, rcl_action_get_server_names_and_types_by_node, name, space);
+        use.action_clients =
+            node_actions(*node_, rcl_action_get_client_names_and_types_by_node, name, space);
+        out.nodes[full] = std::move(use);
+    }
+
+    const auto endpoints = [&self](const std::vector<rclcpp::TopicEndpointInfo>& infos) {
+        std::vector<Endpoint> found;
+        for (const auto& info : infos) {
+            std::string node =
+                node_known(info) ? join_name(info.node_namespace(), info.node_name()) : std::string();
+            if (node != self) {
+                found.push_back(Endpoint{std::move(node), info.qos_profile()});
+            }
+        }
+        return found;
+    };
+    for (const auto& [topic, topic_types] : node_->get_topic_names_and_types()) {
+        TopicUse use{topic_types, endpoints(node_->get_publishers_info_by_topic(topic)),
+                     endpoints(node_->get_subscriptions_info_by_topic(topic))};
+        if (!use.publishers.empty() || !use.subscriptions.empty()) {
+            out.topics.emplace(topic, std::move(use));
+        }
+    }
+    return out;
 }
 
 json Ros::topic_info(const std::string& topic) const {
@@ -857,6 +908,12 @@ std::optional<json> Ros::transform(const std::string& target, const std::string&
         out["age_seconds"] = std::round(age * 1000.0) / 1000.0;
     }
     return out;
+}
+
+std::string Ros::frames_yaml() {
+    listen_to_transforms();
+    const std::lock_guard lock(mutex_);
+    return tf_buffer_->allFramesAsYAML(tf2_ros::fromRclcpp(node_->now()));
 }
 
 std::vector<std::string> Ros::frames() {

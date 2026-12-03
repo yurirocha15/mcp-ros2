@@ -1,6 +1,6 @@
 // End-to-end tests of the server binary over stdio, against a test node (Robot) with published
 // topics (camera images, a map and a point cloud among them), subscribed topics, a service, an
-// action, parameters, a static transform and log messages, and a lifecycle node.
+// action, parameters, transforms, diagnostics and log messages, and a lifecycle node.
 
 #include "image.hpp"
 
@@ -8,6 +8,8 @@
 #include <mcp/transport/http_client.hpp>
 #include <mcp/transport/tls.hpp>
 
+#include <rmw/rmw.h>
+#include <diagnostic_msgs/msg/diagnostic_array.hpp>
 #include <example_interfaces/action/fibonacci.hpp>
 #include <example_interfaces/srv/add_two_ints.hpp>
 #include <geometry_msgs/msg/transform_stamped.hpp>
@@ -23,6 +25,7 @@
 #include <sensor_msgs/msg/point_cloud2.hpp>
 #include <std_msgs/msg/string.hpp>
 #include <tf2_ros/static_transform_broadcaster.hpp>
+#include <tf2_ros/transform_broadcaster.hpp>
 
 #include <gtest/gtest.h>
 #include <boost/asio/io_context.hpp>
@@ -65,8 +68,8 @@ using namespace std::chrono_literals;
 using Fibonacci = example_interfaces::action::Fibonacci;
 using FibonacciHandle = rclcpp_action::ServerGoalHandle<Fibonacci>;
 
-/// Test node with publishers, subscriptions, a service, an action server, parameters and a static
-/// transform, and a lifecycle node beside it.
+/// Test node with publishers, subscriptions, a service, an action server, parameters, transforms
+/// and diagnostics, and a lifecycle node beside it. It also has problems for doctor to find.
 class Robot {
    public:
     Robot()
@@ -88,6 +91,18 @@ class Robot {
         compressed_ = node_->create_publisher<sensor_msgs::msg::CompressedImage>(
             "camera/image_raw/compressed", 10);
         cloud_ = node_->create_publisher<sensor_msgs::msg::PointCloud2>("points", 10);
+        diagnostics_ =
+            node_->create_publisher<diagnostic_msgs::msg::DiagnosticArray>("diagnostics", 10);
+        moving_ = std::make_shared<tf2_ros::TransformBroadcaster>(node_);
+        // A subscription that cannot hear its best-effort publisher, a subscription to a topic
+        // nobody publishes, and a client of a service nobody offers.
+        best_effort_ =
+            node_->create_publisher<std_msgs::msg::String>("bad_qos", rclcpp::QoS(10).best_effort());
+        reliable_ = node_->create_subscription<std_msgs::msg::String>(
+            "bad_qos", rclcpp::QoS(10).reliable(), [](const std_msgs::msg::String&) {});
+        lonely_ = node_->create_subscription<std_msgs::msg::String>(
+            "lonely", 10, [](const std_msgs::msg::String&) {});
+        missing_ = node_->create_client<example_interfaces::srv::AddTwoInts>("missing_service");
         timer_ = node_->create_wall_timer(50ms, [this] {
             std_msgs::msg::String message;
             message.data = "hello " + std::to_string(sent_++);
@@ -95,6 +110,8 @@ class Robot {
             camera_->publish(camera_image());
             compressed_->publish(compressed_image());
             cloud_->publish(point_cloud());
+            diagnostics_->publish(diagnostic_array());
+            moving_->sendTransform(moving_transforms());
         });
         // Published once, as map servers do: late subscribers get it through transient local.
         map_ = node_->create_publisher<nav_msgs::msg::OccupancyGrid>("map",
@@ -227,6 +244,40 @@ class Robot {
         return cloud;
     }
 
+    /// A motor that is fine and a battery that runs low.
+    static diagnostic_msgs::msg::DiagnosticArray diagnostic_array() {
+        diagnostic_msgs::msg::DiagnosticStatus motor;
+        motor.level = diagnostic_msgs::msg::DiagnosticStatus::OK;
+        motor.name = "motor";
+        motor.message = "running";
+        motor.hardware_id = "motor_1";
+        diagnostic_msgs::msg::KeyValue temperature;
+        temperature.key = "temperature";
+        temperature.value = "40";
+        motor.values.push_back(temperature);
+        diagnostic_msgs::msg::DiagnosticStatus battery;
+        battery.level = diagnostic_msgs::msg::DiagnosticStatus::WARN;
+        battery.name = "battery";
+        battery.message = "low";
+        diagnostic_msgs::msg::DiagnosticArray array;
+        array.status = {motor, battery};
+        return array;
+    }
+
+    /// An arm on base_link, and a frame under odom, a tree of its own.
+    std::vector<geometry_msgs::msg::TransformStamped> moving_transforms() const {
+        geometry_msgs::msg::TransformStamped arm;
+        arm.header.stamp = node_->now();
+        arm.header.frame_id = "base_link";
+        arm.child_frame_id = "arm";
+        arm.transform.translation.z = 0.5;
+        arm.transform.rotation.w = 1.0;
+        geometry_msgs::msg::TransformStamped drift = arm;
+        drift.header.frame_id = "odom";
+        drift.child_frame_id = "drift";
+        return {arm, drift};
+    }
+
     /// A 4x3 map with free, occupied, half-occupied and unknown cells.
     static nav_msgs::msg::OccupancyGrid occupancy_grid() {
         nav_msgs::msg::OccupancyGrid map;
@@ -281,6 +332,12 @@ class Robot {
     rclcpp::Publisher<sensor_msgs::msg::CompressedImage>::SharedPtr compressed_;
     rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr cloud_;
     rclcpp::Publisher<nav_msgs::msg::OccupancyGrid>::SharedPtr map_;
+    rclcpp::Publisher<diagnostic_msgs::msg::DiagnosticArray>::SharedPtr diagnostics_;
+    rclcpp::Publisher<std_msgs::msg::String>::SharedPtr best_effort_;
+    rclcpp::Subscription<std_msgs::msg::String>::SharedPtr reliable_;
+    rclcpp::Subscription<std_msgs::msg::String>::SharedPtr lonely_;
+    rclcpp::Client<example_interfaces::srv::AddTwoInts>::SharedPtr missing_;
+    std::shared_ptr<tf2_ros::TransformBroadcaster> moving_;
     rclcpp::TimerBase::SharedPtr timer_;
     rclcpp::Subscription<geometry_msgs::msg::Twist>::SharedPtr commands_;
     rclcpp::Subscription<geometry_msgs::msg::TwistStamped>::SharedPtr stamped_;
@@ -748,9 +805,6 @@ TEST_F(ServerTest, LooksUpTransforms) {
     EXPECT_DOUBLE_EQ(transform["translation"]["x"].get<double>(), 1.0);
     EXPECT_DOUBLE_EQ(transform["translation"]["y"].get<double>(), 2.0);
     EXPECT_NEAR(transform["rpy_degrees"]["yaw"].get<double>(), 90.0, 0.01);
-    const json frames = call("list_frames")["frames"];
-    EXPECT_TRUE(contains_name(frames, "map"));
-    EXPECT_TRUE(contains_name(frames, "base_link"));
     EXPECT_NE(call_error("lookup_transform",
                          {{"target_frame", "map"}, {"source_frame", "moon"}, {"timeout", 0.3}})
                   .find("No transform from moon to map"),
@@ -764,8 +818,9 @@ TEST_F(ServerTest, ReadOnlyLeavesOutWhatActs) {
          {"publish", "call_service", "send_action_goal", "set_parameters", "lifecycle_transition"}) {
         EXPECT_EQ(std::find(names.begin(), names.end(), acting), names.end()) << acting;
     }
-    for (const char* reading : {"echo", "get_parameters", "lookup_transform", "view_image", "get_logs",
-                                "lifecycle_state", "list_interfaces"}) {
+    for (const char* reading :
+         {"echo", "get_parameters", "lookup_transform", "view_image", "get_logs", "lifecycle_state",
+          "list_interfaces", "doctor", "get_diagnostics", "tf_tree", "view_graph"}) {
         EXPECT_NE(std::find(names.begin(), names.end(), reading), names.end()) << reading;
     }
 }
@@ -1091,6 +1146,96 @@ TEST_F(ServerTest, AllowLimitsWhatStarts) {
               std::string::npos);
     // Listing is not limited.
     EXPECT_EQ(call("list_launchables", {{"package", name}})["launch_files"], json({"wait.launch.py"}));
+}
+
+TEST_F(ServerTest, ChecksTheSystem) {
+    connect();
+    const json report = call("doctor");
+    const std::string shown = report.dump(2);
+    std::vector<std::string> problems;
+    for (const json& problem : report["problems"]) {
+        problems.push_back(problem["severity"].get<std::string>() + " " +
+                           problem["check"].get<std::string>() + ": " +
+                           problem["message"].get<std::string>());
+        if (problem["check"] == "qos") {
+            EXPECT_NE(problems.back().find("/bad_qos"), std::string::npos) << shown;
+        }
+    }
+    const auto found = [&problems](const std::string& text) {
+        return std::any_of(problems.begin(), problems.end(), [&text](const std::string& problem) {
+            return problem.find(text) != std::string::npos;
+        });
+    };
+    // The middleware judges QoS: Zenoh delivers best-effort messages to reliable subscriptions, so
+    // only the DDS ones report /bad_qos.
+    const bool zenoh = std::string(rmw_get_implementation_identifier()) == "rmw_zenoh_cpp";
+    EXPECT_EQ(found("error qos: On /bad_qos, /test_robot does not hear /test_robot"), !zenoh) << shown;
+    EXPECT_TRUE(found("info unpublished: /test_robot subscribes to /lonely, which no node publishes."))
+        << shown;
+    EXPECT_TRUE(
+        found("warning services: /test_robot uses the service /missing_service, which no node offers."))
+        << shown;
+    EXPECT_TRUE(found("warning tf: The frames form 2 separate trees, under map and odom")) << shown;
+    EXPECT_TRUE(found("warning diagnostics: battery reports warn: low")) << shown;
+    EXPECT_EQ(report["summary"]["errors"], zenoh ? 0 : 1) << shown;
+    EXPECT_EQ(report["checked"]["frames"], 3) << shown;
+    EXPECT_EQ(report["checked"]["diagnostics"], 2) << shown;
+}
+
+TEST_F(ServerTest, ReadsDiagnostics) {
+    connect();
+    const json all = call("get_diagnostics", {{"wait", 1}});
+    EXPECT_EQ(all["topic"], "/diagnostics");
+    ASSERT_EQ(all["statuses"].size(), 2U) << all.dump();
+    EXPECT_EQ(all["statuses"][0], json({{"name", "battery"}, {"level", "warn"}, {"message", "low"}}));
+    EXPECT_EQ(all["statuses"][1]["hardware_id"], "motor_1");
+    EXPECT_EQ(all["counts"], json({{"ok", 1}, {"warn", 1}, {"error", 0}, {"stale", 0}}));
+    EXPECT_EQ(call("get_diagnostics", {{"level", "warn"}, {"wait", 1}})["statuses"].size(), 1U);
+    const json motor =
+        call("get_diagnostics", {{"contains", "MOTOR_1"}, {"values", true}, {"wait", 1}});
+    ASSERT_EQ(motor["statuses"].size(), 1U) << motor.dump();
+    EXPECT_EQ(motor["statuses"][0]["values"], json({{"temperature", "40"}}));
+    // The input schema lists the levels, so the call is refused before it runs.
+    const std::string bad = call_error("get_diagnostics", {{"level", "bad"}});
+    EXPECT_NE(bad.find("Invalid arguments: /level"), std::string::npos) << bad;
+}
+
+TEST_F(ServerTest, ShowsTheTfTree) {
+    connect();
+    const json tree = call("tf_tree");
+    const std::string shown = tree.dump(2);
+    EXPECT_EQ(tree["roots"], json({"map", "odom"})) << shown;
+    EXPECT_NE(tree["tree"].get<std::string>().find("map\n  base_link (static)\n    arm ("),
+              std::string::npos)
+        << shown;
+    ASSERT_EQ(tree["frames"].size(), 3U) << shown;
+    const json& arm = tree["frames"][0];
+    EXPECT_EQ(arm["frame"], "arm");
+    EXPECT_EQ(arm["parent"], "base_link");
+    EXPECT_EQ(arm["static"], false);
+    EXPECT_GT(arm["rate_hz"], 0) << shown;
+    EXPECT_LT(arm["age_seconds"], 1) << shown;
+    ASSERT_EQ(tree["problems"].size(), 1U) << shown;
+    EXPECT_NE(tree["problems"][0]["message"].get<std::string>().find("2 separate trees"),
+              std::string::npos);
+}
+
+TEST_F(ServerTest, DrawsTheGraph) {
+    connect();
+    const mcp::CallToolResult result =
+        call_result("view_graph", {{"node", "/test_robot"}, {"services", true}});
+    ASSERT_FALSE(result.content.empty());
+    const auto* text = std::get_if<mcp::TextContent>(&result.content[0]);
+    ASSERT_NE(text, nullptr);
+    EXPECT_EQ(text->text.rfind("```mermaid\nflowchart LR\n", 0), 0U) << text->text;
+    EXPECT_NE(text->text.find("[\"/chatter\"]"), std::string::npos) << text->text;
+    EXPECT_NE(text->text.find("{{\"/add_two_ints\"}} -.-> n"), std::string::npos) << text->text;
+    EXPECT_NE(text->text.find("{{\"/missing_service\"}}"), std::string::npos) << text->text;
+    EXPECT_NE(text->text.find("([\"/test_robot\"]) --> t"), std::string::npos) << text->text;
+    EXPECT_NE(text->text.find("([\"/test_robot\"]) -.-> s"), std::string::npos) << text->text;
+    EXPECT_FALSE(result.structuredContent.has_value());
+    EXPECT_NE(call_error("view_graph", {{"node", "/nobody"}}).find("There is no node /nobody"),
+              std::string::npos);
 }
 
 TEST(HttpsServerTest, ServesHttpsToClientsWithTheToken) {

@@ -21,6 +21,7 @@
 
   <depend>action_msgs</depend>
   <depend version_gte="1.8.3">ament_index_cpp</depend>
+  <depend>diagnostic_msgs</depend>
   <depend>geometry_msgs</depend>
   <depend>libssl-dev</depend>
   <depend>lifecycle_msgs</depend>
