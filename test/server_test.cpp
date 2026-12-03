@@ -1338,6 +1338,51 @@ TEST_F(ServerTest, AsksBeforeActing) {
     EXPECT_NE(call_error("call_service", request).find("could not ask"), std::string::npos);
 }
 
+TEST_F(ServerTest, OffersPromptsAndCompletions) {
+    connect();
+    std::vector<std::string> names;
+    for (const auto& prompt : client_->sync().list_prompts().prompts) {
+        names.push_back(prompt.name);
+    }
+    std::sort(names.begin(), names.end());
+    EXPECT_EQ(names, (std::vector<std::string>{"check_tf", "diagnose_node", "robot_health",
+                                               "why_no_messages"}));
+    const auto text_of = [](const mcp::GetPromptResult& result) {
+        const auto* text = result.messages.empty()
+                               ? nullptr
+                               : std::get_if<mcp::TextContent>(&result.messages[0].content);
+        return text != nullptr ? text->text : std::string();
+    };
+    const std::string node =
+        text_of(client_->sync().get_prompt("diagnose_node", {{"node", "/test_robot"}}));
+    EXPECT_NE(node.find("the ROS 2 node /test_robot"), std::string::npos) << node;
+    EXPECT_NE(node.find("get_logs with node /test_robot"), std::string::npos) << node;
+    const std::string tf =
+        text_of(client_->sync().get_prompt("check_tf", {{"source", "base_link"}, {"target", "map"}}));
+    EXPECT_NE(tf.find("lookup_transform from base_link to map"), std::string::npos) << tf;
+    EXPECT_NE(text_of(client_->sync().get_prompt("robot_health")).find("Run doctor"),
+              std::string::npos);
+    EXPECT_ANY_THROW(client_->sync().get_prompt("diagnose_node"));
+
+    const auto complete = [this](mcp::CompleteReference ref, const std::string& argument,
+                                 const std::string& value) {
+        mcp::CompleteParams params;
+        params.ref = std::move(ref);
+        params.argument = {argument, value};
+        return client_->sync().complete(params).completion.values;
+    };
+    EXPECT_EQ(complete(mcp::PromptReference{"ref/prompt", "diagnose_node"}, "node", "test_r"),
+              std::vector<std::string>{"/test_robot"});
+    EXPECT_EQ(complete(mcp::ResourceTemplateReference{"ref/resource", "ros://topic{+topic}"}, "topic",
+                       "/CHAT"),
+              std::vector<std::string>{"/chatter"});
+    // The server starts listening to transforms when asked for the first time.
+    EXPECT_TRUE(wait_for([&complete] {
+        return complete(mcp::PromptReference{"ref/prompt", "check_tf"}, "source", "base") ==
+               std::vector<std::string>{"base_link"};
+    }));
+}
+
 TEST_F(ServerTest, RecordsBags) {
     const auto dir = std::filesystem::temp_directory_path() /
                      ("mcp_ros2_bags_" + std::to_string(std::random_device{}()));

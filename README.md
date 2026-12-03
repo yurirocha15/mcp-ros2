@@ -104,6 +104,18 @@ there.
 - `ros://topic/<name>`, such as `ros://topic/odom`: the newest message on a topic. A client that
   subscribes to it with `resources/subscribe` hears when new messages arrive, at most once a second.
 
+## Prompts
+
+Prompts start an agent on a common task with the tools that fit it:
+
+- `diagnose_node`: find out why a node misbehaves.
+- `why_no_messages`: find out why a topic has no messages, or not the expected ones.
+- `check_tf`: check the TF tree, and optionally the transform between two frames.
+- `robot_health`: an overview of what works and what does not.
+
+Clients that offer completions complete the prompts' node, topic and frame arguments, and the topic
+of `ros://topic/<name>`, from the running system.
+
 ## Messages as JSON
 
 A message is a JSON object with the type's field names. Nested messages are objects and arrays are

@@ -15,3 +15,4 @@ Forthcoming
 * With ``--bag-dir``, ``bag_record`` and ``bag_info``, which record topics into bags and describe
   them.
 * ``--confirm``, which asks the user before each call that starts or changes something.
+* Prompts for common checks, and completions of node, topic and frame names.

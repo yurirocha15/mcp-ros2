@@ -61,6 +61,8 @@ constexpr std::size_t g_INTERFACES_SHOWN = 500;
 constexpr double g_LOG_CHECK_SECONDS = 300;
 /// The longest description of an action that --confirm shows the user.
 constexpr std::size_t g_CONFIRM_TEXT = 2000;
+/// The most completion values MCP lets a server return at once.
+constexpr std::size_t g_MAX_COMPLETIONS = 100;
 
 const std::string g_GRAPH_URI = "ros://graph";
 const std::string g_TOPIC_URI = "ros://topic";
@@ -1815,6 +1817,87 @@ mcp::Task<json> view_graph(mcp::Context& ctx, Tools tools, json args) {
         {"content", json::array({json{{"type", "text"}, {"text", "```mermaid\n" + chart + "```"}}})}};
 }
 
+// Prompts.
+
+std::string diagnose_node_prompt(const std::string& node, bool logs) {
+    return "Find out what is wrong with the ROS 2 node " + node +
+           ". Use node_info to see what it publishes, subscribes to, offers and calls; topic_info and "
+           "topic_hz on its main topics to check that messages flow and that QoS matches; " +
+           (logs ? "get_logs with node " + node + " and level warn for its warnings and errors; "
+                 : std::string()) +
+           "get_parameters for its configuration; lifecycle_state if it is a lifecycle node; and "
+           "doctor for problems around it. Report the likely causes, each with its evidence, and "
+           "the fixes you suggest. Do not change parameters, states or anything else without "
+           "asking me first.";
+}
+
+std::string why_no_messages_prompt(const std::string& topic, bool logs) {
+    return "Find out why " + topic +
+           " has no messages, or not the ones expected. Use topic_info for its publishers, "
+           "subscribers, types and QoS; topic_hz for whether and how often messages arrive; echo "
+           "with a short timeout to see one; node_info on its publishers to see what they need "
+           "themselves; " +
+           (logs ? std::string("get_logs for what those nodes logged; ") : std::string()) +
+           "and doctor for QoS mismatches and missing publishers. Report what you found and what "
+           "would fix it, without changing anything.";
+}
+
+std::string check_tf_prompt(const std::string& source, const std::string& target) {
+    const bool pair = !source.empty() && !target.empty();
+    return "Check the TF tree" + (pair ? " between " + source + " and " + target : std::string()) +
+           ". Use tf_tree for the frames, their parents, rates and ages" +
+           (pair ? "; lookup_transform from " + source + " to " + target : std::string()) +
+           "; and topic_info on /tf and /tf_static for the nodes that publish them. Explain "
+           "separate trees, missing frames and transforms that stopped coming, and which node "
+           "should publish what is missing.";
+}
+
+std::string robot_health_prompt() {
+    return "Give me an overview of the robot's health. Run doctor, then topic_hz on the main sensor "
+           "topics, and follow up on what doctor found. Summarize what works, what does not, and "
+           "what to look at first.";
+}
+
+/// Completions of node, topic and frame names for the prompts' arguments and for the topic of
+/// ros://topic{+topic}.
+mcp::Task<mcp::CompleteResult> complete(Tools tools, mcp::CompleteParams params) {
+    const std::string& argument = params.argument.name;
+    const bool prompt = std::holds_alternative<mcp::PromptReference>(params.ref);
+    const bool topic_template =
+        !prompt && std::get<mcp::ResourceTemplateReference>(params.ref).uri == g_TOPIC_URI + "{+topic}";
+    std::vector<std::string> names;
+    try {
+        Ros& ros = tools->ros;
+        if (prompt && argument == "node") {
+            names = ros.nodes().get<std::vector<std::string>>();
+        } else if ((prompt || topic_template) && argument == "topic") {
+            for (const json& topic : ros.topics(false)) {
+                names.push_back(topic.at("name"));
+            }
+        } else if (prompt && (argument == "source" || argument == "target")) {
+            names = ros.frames();
+        }
+    } catch (const std::exception&) {
+        // The graph can change while it is read; offer nothing this time.
+    }
+    const std::string typed = lower(params.argument.value);
+    std::vector<std::string> matching;
+    for (const auto& name : names) {
+        const std::string plain = lower(name);
+        if (plain.starts_with(typed) || (!typed.starts_with("/") && plain.starts_with("/" + typed))) {
+            matching.push_back(name);
+        }
+    }
+    mcp::CompleteResult result;
+    result.completion.total = static_cast<std::int64_t>(matching.size());
+    result.completion.hasMore = matching.size() > g_MAX_COMPLETIONS;
+    if (matching.size() > g_MAX_COMPLETIONS) {
+        matching.resize(g_MAX_COMPLETIONS);
+    }
+    result.completion.values = std::move(matching);
+    co_return result;
+}
+
 // Started programs.
 
 json launchables_json(const Launchables& found) {
@@ -2907,6 +2990,55 @@ RosTools::RosTools(mcp::Server& server, Ros& ros, const Options& options, Spawn 
                  object_schema({{"name", property("string", "The bag, such as drive_1")}}), g_READS),
             bag_info);
     }
+
+    // Prompts, and completions of their arguments and of the topic resource's topic.
+    const bool logs = options.log_buffer > 0;
+    const auto prompt = [](const char* name, const char* title, const char* description,
+                           std::vector<mcp::PromptArgument> arguments) {
+        mcp::Prompt out;
+        out.name = name;
+        out.title = title;
+        out.description = description;
+        if (!arguments.empty()) {
+            out.arguments = std::move(arguments);
+        }
+        return out;
+    };
+    const auto argument = [](const char* name, const char* description, bool required) {
+        mcp::PromptArgument out;
+        out.name = name;
+        out.description = description;
+        out.required = required;
+        return out;
+    };
+    using Arguments = mcp::Server::PromptArguments;
+    server.add_text_prompt(
+        prompt("diagnose_node", "Diagnose a node",
+               "Find out why a node misbehaves, from its connections, data, logs and state",
+               {argument("node", "The node, such as /controller_server", true)}),
+        [logs](const Arguments& args) { return diagnose_node_prompt(args.at("node"), logs); });
+    server.add_text_prompt(
+        prompt("why_no_messages", "Why no messages",
+               "Find out why a topic has no messages, or not the expected ones",
+               {argument("topic", "The topic, such as /scan", true)}),
+        [logs](const Arguments& args) { return why_no_messages_prompt(args.at("topic"), logs); });
+    server.add_text_prompt(
+        prompt("check_tf", "Check transforms",
+               "Check the TF tree, and optionally the transform between two frames",
+               {argument("source", "The frame to transform from, such as base_link", false),
+                argument("target", "The frame to transform to, such as map", false)}),
+        [](const Arguments& args) {
+            const auto value = [&args](const char* name) {
+                const auto found = args.find(name);
+                return found != args.end() ? found->second : std::string();
+            };
+            return check_tf_prompt(value("source"), value("target"));
+        });
+    server.add_text_prompt(
+        prompt("robot_health", "Robot health", "An overview of what works and what does not", {}),
+        [](const Arguments&) { return robot_health_prompt(); });
+    server.set_completion_provider(
+        [tools = shared_](const mcp::CompleteParams& params) { return complete(tools, params); });
 
     mcp::Resource graph;
     graph.uri = g_GRAPH_URI;
