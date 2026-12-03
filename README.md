@@ -84,6 +84,13 @@ With `--allow-launch`, the server also has tools that start and stop programs:
 | `list_processes` | The programs started: whether they still run, their exit code and their newest output. |
 | `stop_process` | Stops a started program and the processes it started, as Ctrl-C does, then forcibly. |
 
+With `--bag-dir=<dir>`, it can record bags there:
+
+| Tool | What it does |
+| --- | --- |
+| `bag_record` | Records topics with `ros2 bag record`, for a while or until `stop_process` stops it. |
+| `bag_info` | The bags in the directory, or what one of them holds. |
+
 Long-running calls report progress, and a client can cancel them: a cancelled `echo` returns what
 it received so far, and an action goal still running when its call is cancelled or times out is
 cancelled on the action server. A goal that takes longer than a call should, such as a navigation
@@ -221,6 +228,7 @@ ros2 run mcp_ros2 mcp_ros2 --transport=http --host=0.0.0.0 \
 | --- | --- | --- |
 | `--read-only` | off | Leave out the tools that change the system, and `action_goal_status`. |
 | `--allow-launch` | off | Add the tools that start and stop programs (see [Safety](#safety)). |
+| `--bag-dir=<dir>` | none | Add `bag_record` and `bag_info`, which record bags into this directory and describe them. |
 | `--allow=<pattern>` | any name | Let the tools that act touch only matching names; repeatable. |
 | `--deny=<pattern>` | none | Never let them touch matching names; repeatable. |
 | `--node-name=<name>` | `mcp_ros2` | The server's node name. |
@@ -271,6 +279,9 @@ start drivers and controllers, so the option is off by default and `--read-only`
 out even with it; `--allow=/turtlesim`, for example, limits them to one package. A started program
 runs in a process group of its own (a job object on Windows), so `stop_process` stops it together
 with the nodes it started, and the server stops what is left when it exits.
+
+`--bag-dir` lets an agent record topics into bags in that directory, under plain names such as
+`drive_1`; `--read-only` leaves out `bag_record`.
 
 ## How it works
 

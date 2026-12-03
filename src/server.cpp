@@ -21,7 +21,9 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <ctime>
 #include <deque>
+#include <filesystem>
 #include <iostream>
 #include <map>
 #include <mutex>
@@ -111,6 +113,8 @@ struct Hints {
 constexpr Hints g_READS{true, false};
 /// Annotations of the tools that change the system, which may move a robot.
 constexpr Hints g_ACTS{false, true};
+/// Annotations of the tools that only write files.
+constexpr Hints g_WRITES{false, false};
 
 mcp::Tool tool(const char* name, const char* title, const std::string& description, json schema,
                Hints hints) {
@@ -383,7 +387,10 @@ struct RosTools::Shared {
     };
 
     Shared(Ros& ros_ref, const Options& options)
-        : ros(ros_ref), access(options.allow, options.deny), discovery_wait(options.discovery_wait) {}
+        : ros(ros_ref),
+          access(options.allow, options.deny),
+          discovery_wait(options.discovery_wait),
+          bag_dir(options.bag_dir) {}
 
     /// Throws when g_MAX_RUNNING started programs are still running.
     void check_room() {
@@ -487,6 +494,8 @@ struct RosTools::Shared {
     Ros& ros;
     const AccessRules access;
     const double discovery_wait;
+    /// Where bag_record writes bags.
+    const std::filesystem::path bag_dir;
 
    private:
     std::mutex mutex_;
@@ -1814,7 +1823,8 @@ json process_json(const RosTools::Shared::Started& started, std::size_t lines) {
         {"id", started.id},
         {"kind", started.kind},
         {"package", started.package},
-        {started.kind == "launch" ? "file" : "executable", started.target},
+        {started.kind == "launch" ? "file" : (started.kind == "run" ? "executable" : "bag"),
+         started.target},
         {"command", joined(started.command, " ")},
         {"pid", process.pid()},
         {"status",
@@ -1829,9 +1839,10 @@ json process_json(const RosTools::Shared::Started& started, std::size_t lines) {
     return out;
 }
 
-mcp::Task<json> start_program(mcp::Context& ctx, Tools tools, std::string kind, std::string package,
-                              std::string target, std::vector<std::string> command, double watch) {
-    tools->check_room();
+/// Starts @p command and keeps it under a new ID.
+RosTools::Shared::Started spawn(RosTools::Shared& tools, std::string kind, std::string package,
+                                std::string target, const std::vector<std::string>& command) {
+    tools.check_room();
     RosTools::Shared::Started started{{},
                                       std::move(kind),
                                       std::move(package),
@@ -1839,7 +1850,13 @@ mcp::Task<json> start_program(mcp::Context& ctx, Tools tools, std::string kind, 
                                       command,
                                       Clock::now(),
                                       std::make_shared<Process>(command)};
-    started.id = tools->add_process(started);
+    started.id = tools.add_process(started);
+    return started;
+}
+
+mcp::Task<json> start_program(mcp::Context& ctx, Tools tools, std::string kind, std::string package,
+                              std::string target, std::vector<std::string> command, double watch) {
+    const auto started = spawn(*tools, std::move(kind), std::move(package), std::move(target), command);
     // Watch it for a moment, so that a program that fails at once shows why.
     Process& process = *started.process;
     co_await wait_until(ctx, Clock::now() + seconds(watch), [&process] { return !process.running(); });
@@ -1924,9 +1941,35 @@ mcp::Task<json> list_processes(mcp::Context& /*ctx*/, Tools tools, json args) {
     co_return json{{"processes", std::move(processes)}};
 }
 
+/// Stops @p process as Ctrl-C does, waiting @p timeout seconds, then in harder ways what is left.
+/// Returns the way that stopped it: interrupt, terminate or kill; empty when the call was
+/// cancelled first.
+mcp::Task<std::string> stop(mcp::Context& ctx, Process& process, double timeout) {
+    const auto gone = [&process] { return !process.alive(); };
+    if (process.interrupt() && co_await wait_until(ctx, Clock::now() + seconds(timeout), gone)) {
+        co_return std::string("interrupt");
+    }
+    if (ctx.is_cancelled()) {
+        co_return std::string();
+    }
+    process.terminate();
+    if (co_await wait_until(ctx, Clock::now() + std::chrono::seconds(3), gone)) {
+        co_return std::string("terminate");
+    }
+    if (ctx.is_cancelled()) {
+        co_return std::string();
+    }
+    process.kill();
+    co_await wait_until(ctx, Clock::now() + std::chrono::seconds(2), gone);
+    co_return std::string("kill");
+}
+
 mcp::Task<json> stop_process(mcp::Context& ctx, Tools tools, json args) {
     const auto started = started_program(*tools, required_string(args, "id"));
-    tools->access.check("stop programs of", "/" + started.package);
+    // A recording reads topics, which --allow does not limit.
+    if (started.kind != "bag") {
+        tools->access.check("stop programs of", "/" + started.package);
+    }
     const double timeout = number_arg(args, "timeout", 1, 120).value_or(10);
     Process& process = *started.process;
     if (!process.alive()) {
@@ -1934,23 +1977,7 @@ mcp::Task<json> stop_process(mcp::Context& ctx, Tools tools, json args) {
         out["note"] = "It had already exited.";
         co_return out;
     }
-    // Ctrl-C first, as in a terminal, then harder ways for what is left.
-    const auto gone = [&process] { return !process.alive(); };
-    std::string how;
-    if (process.interrupt() && co_await wait_until(ctx, Clock::now() + seconds(timeout), gone)) {
-        how = "interrupt";
-    }
-    if (how.empty() && !ctx.is_cancelled()) {
-        process.terminate();
-        if (co_await wait_until(ctx, Clock::now() + std::chrono::seconds(3), gone)) {
-            how = "terminate";
-        }
-    }
-    if (how.empty() && !ctx.is_cancelled()) {
-        process.kill();
-        co_await wait_until(ctx, Clock::now() + std::chrono::seconds(2), gone);
-        how = "kill";
-    }
+    const std::string how = co_await stop(ctx, process, timeout);
     json out = process_json(started, 20);
     if (!how.empty()) {
         out["stopped_by"] = how;
@@ -1961,6 +1988,173 @@ mcp::Task<json> stop_process(mcp::Context& ctx, Tools tools, json args) {
                           : std::string("Some of its processes are still running.");
     }
     co_return out;
+}
+
+// Bags.
+
+/// The bag named @p name in the bag directory. Names are plain, such as drive_1.
+std::filesystem::path bag_path(const RosTools::Shared& tools, const std::string& name) {
+    const bool plain =
+        !name.empty() && name.front() != '.' && std::all_of(name.begin(), name.end(), [](char c) {
+            return std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '_' || c == '-' || c == '.';
+        });
+    if (!plain) {
+        throw std::invalid_argument("'" + name +
+                                    "' is not a bag name: letters, digits, '_', '-' and '.', such as "
+                                    "drive_1");
+    }
+    return tools.bag_dir / name;
+}
+
+/// Runs @p command to its end, for at most @p timeout seconds, and returns its output; throws
+/// when it fails.
+mcp::Task<std::vector<std::string>> run_to_end(mcp::Context& ctx, std::vector<std::string> command,
+                                               double timeout) {
+    Process process(command);
+    const bool ended = co_await wait_until(ctx, Clock::now() + seconds(timeout), [&process] {
+        return !process.alive() && process.output_ended();
+    });
+    if (!ended) {
+        process.kill();
+        throw RosError(joined(command, " ") + " did not finish: " + stopped(ctx, timeout));
+    }
+    auto lines = process.output(500);
+    if (process.exit_code().value_or(1) != 0) {
+        throw RosError(joined(command, " ") + " failed: " + joined(lines, "\n"));
+    }
+    co_return lines;
+}
+
+/// A bag name from the current local time, such as bag_20261203_141500.
+std::string timestamped_bag_name() {
+    const std::time_t now = std::time(nullptr);
+    std::tm local{};
+#ifdef _WIN32
+    localtime_s(&local, &now);
+#else
+    localtime_r(&now, &local);
+#endif
+    std::array<char, 32> text{};
+    const std::size_t size = std::strftime(text.data(), text.size(), "bag_%Y%m%d_%H%M%S", &local);
+    return std::string(text.data(), size);
+}
+
+mcp::Task<json> bag_record(mcp::Context& ctx, Tools tools, json args) {
+    std::vector<std::string> topics;
+    if (const auto it = args.find("topics"); it != args.end() && it->is_array()) {
+        for (const json& name : *it) {
+            if (name.is_string() && !name.get<std::string>().empty()) {
+                const std::string qualified = qualified_name(name.get<std::string>());
+                if (std::find(topics.begin(), topics.end(), qualified) == topics.end()) {
+                    topics.push_back(qualified);
+                }
+            }
+        }
+    }
+    const bool all = bool_arg(args, "all");
+    if (all == !topics.empty()) {
+        throw std::invalid_argument("Give topics, or all: true to record every topic");
+    }
+    const auto given = string_arg(args, "name");
+    std::string name = given.value_or(timestamped_bag_name());
+    std::error_code error;
+    // Two recordings started within a second get the same time in their names.
+    for (int k = 2; !given && std::filesystem::exists(bag_path(*tools, name), error); ++k) {
+        name = timestamped_bag_name() + "_" + std::to_string(k);
+    }
+    const auto path = bag_path(*tools, name);
+    if (std::filesystem::exists(path, error)) {
+        throw std::invalid_argument("There is a bag named " + name + " in " + tools->bag_dir.string() +
+                                    " already; give another name");
+    }
+    const auto duration = number_arg(args, "duration", 0.5, 86400);
+    std::vector<std::string> command{"ros2", "bag", "record", "--output", path.string()};
+    if (all) {
+        command.emplace_back("--all-topics");
+    } else {
+        command.emplace_back("--topics");
+        command.insert(command.end(), topics.begin(), topics.end());
+    }
+    std::filesystem::create_directories(tools->bag_dir, error);
+    if (!duration) {
+        co_return co_await start_program(ctx, tools, "bag", "ros2bag", name, command, 3);
+    }
+
+    const auto started = spawn(*tools, "bag", "ros2bag", name, command);
+    Process& process = *started.process;
+    // The recorder takes a moment to start; the duration counts from when it says it records.
+    co_await wait_until(ctx, Clock::now() + seconds(15), [&process] {
+        const auto lines = process.output(200);
+        return !process.running() ||
+               std::any_of(lines.begin(), lines.end(), [](const std::string& line) {
+                   return line.find("Recording...") != std::string::npos;
+               });
+    });
+    const auto begun = Clock::now();
+    co_await wait_until(
+        ctx, begun + seconds(*duration), [&process] { return !process.running(); },
+        [&]() -> std::optional<Progress> {
+            const double elapsed = std::chrono::duration<double>(Clock::now() - begun).count();
+            return Progress{rounded(elapsed, 1), duration, "Recording"};
+        });
+    std::string how;
+    if (process.alive()) {
+        how = co_await stop(ctx, process, 10);
+    }
+    co_await wait_until(ctx, Clock::now() + std::chrono::milliseconds(500),
+                        [&process] { return process.output_ended(); });
+    json out = process_json(started, 20);
+    out["path"] = path.string();
+    if (!how.empty()) {
+        out["stopped_by"] = how;
+    }
+    if (std::filesystem::exists(path / "metadata.yaml", error)) {
+        try {
+            std::vector<std::string> info_command{"ros2", "bag", "info", path.string()};
+            std::vector<std::string> info = co_await run_to_end(ctx, std::move(info_command), 30);
+            out["info"] = std::move(info);
+        } catch (const std::exception& failure) {
+            out["note"] = std::string("bag_info cannot read it: ") + failure.what();
+        }
+    } else {
+        out["note"] = "The recorder did not finish the bag; its output says why.";
+    }
+    co_return out;
+}
+
+mcp::Task<json> bag_info(mcp::Context& ctx, Tools tools, json args) {
+    const auto name = string_arg(args, "name");
+    std::error_code error;
+    if (!name || name->empty()) {
+        std::vector<json> bags;
+        for (std::filesystem::directory_iterator it(tools->bag_dir, error), end; !error && it != end;
+             it.increment(error)) {
+            std::error_code ignored;
+            if (!it->is_directory(ignored) ||
+                !std::filesystem::exists(it->path() / "metadata.yaml", ignored)) {
+                continue;
+            }
+            std::uintmax_t bytes = 0;
+            for (std::filesystem::directory_iterator file(it->path(), ignored), last;
+                 !ignored && file != last; file.increment(ignored)) {
+                if (const auto size = file->file_size(ignored); !ignored) {
+                    bytes += size;
+                }
+            }
+            bags.push_back(json{{"name", it->path().filename().string()}, {"bytes", bytes}});
+        }
+        std::sort(bags.begin(), bags.end(),
+                  [](const json& a, const json& b) { return a.at("name") < b.at("name"); });
+        co_return json{{"directory", tools->bag_dir.string()}, {"bags", bags}};
+    }
+    const auto path = bag_path(*tools, *name);
+    if (!std::filesystem::exists(path, error)) {
+        throw std::invalid_argument("There is no bag " + *name + " in " + tools->bag_dir.string() +
+                                    "; bag_info without a name lists the bags there");
+    }
+    std::vector<std::string> info_command{"ros2", "bag", "info", path.string()};
+    std::vector<std::string> info = co_await run_to_end(ctx, std::move(info_command), 30);
+    co_return json{{"bag", *name}, {"path", path.string()}, {"info", std::move(info)}};
 }
 
 }  // namespace
@@ -2564,7 +2758,9 @@ RosTools::RosTools(mcp::Server& server, Ros& ros, const Options& options, Spawn 
             lifecycle_transition);
     }
 
-    if (options.allow_launch && !options.read_only) {
+    const bool launching = options.allow_launch && !options.read_only;
+    const bool recording = !options.bag_dir.empty() && !options.read_only;
+    if (launching) {
         const json watch_property = bounded_property(
             "number", 0, 60, "Seconds to watch the program before returning (default 3)");
         add(tool("list_launchables", "List what can be started",
@@ -2604,26 +2800,54 @@ RosTools::RosTools(mcp::Server& server, Ros& ros, const Options& options, Spawn 
                      {"package", "executable"}),
                  g_ACTS),
             run_executable);
-        add(tool(
-                "list_processes", "List started programs",
-                "The programs started with launch and run: whether they still run, their exit code and "
-                "their newest output lines.",
-                object_schema(
-                    {{"id", property("string", "One program's id, for more of its output")},
-                     {"lines", bounded_property("integer", 0, 500,
-                                                "Output lines of each (default 5, or 50 with id)")}}),
-                g_READS),
+    }
+    if (launching || recording) {
+        add(tool("list_processes", "List started programs",
+                 "The programs started with launch, run and bag_record: whether they still run, their "
+                 "exit code and their newest output lines.",
+                 object_schema(
+                     {{"id", property("string", "One program's id, for more of its output")},
+                      {"lines", bounded_property("integer", 0, 500,
+                                                 "Output lines of each (default 5, or 50 with id)")}}),
+                 g_READS),
             list_processes);
         add(tool("stop_process", "Stop a started program",
-                 "Stops a program started with launch or run, and the processes it started: first as "
-                 "Ctrl-C does, which lets ROS nodes shut down cleanly, then forcibly after timeout.",
+                 "Stops a program started with launch, run or bag_record, and the processes it "
+                 "started: first as Ctrl-C does, which lets ROS nodes shut down cleanly, then "
+                 "forcibly after timeout.",
                  object_schema(
-                     {{"id", property("string", "The id launch or run returned")},
+                     {{"id", property("string",
+                                      "The id launch, run or bag_record "
+                                      "returned")},
                       {"timeout", bounded_property("number", 1, 120,
                                                    "Seconds to wait for a clean stop (default 10)")}},
                      {"id"}),
                  g_ACTS),
             stop_process);
+    }
+    if (recording) {
+        add(tool("bag_record", "Record a bag",
+                 "Records topics with ros2 bag record into a bag in the bag directory. "
+                 "With duration it records that long and returns what the bag holds; without, it "
+                 "records until stop_process stops it.",
+                 object_schema(
+                     {{"topics", string_list_property("The topics to record, such as [\"/odom\", "
+                                                      "\"/scan\"]")},
+                      {"all", property("boolean", "Record every topic instead (default false)")},
+                      {"name", property("string",
+                                        "The bag's name, letters, digits, '_', '-' and "
+                                        "'.' (default: bag_ and the time)")},
+                      {"duration",
+                       bounded_property("number", 0.5, 86400, "Seconds to record before returning")}}),
+                 g_WRITES),
+            bag_record);
+    }
+    if (!options.bag_dir.empty()) {
+        add(tool("bag_info", "Describe bags",
+                 "The bags in the bag directory or, with name, what one holds: its "
+                 "duration, topics, types and message counts, as ros2 bag info reports them.",
+                 object_schema({{"name", property("string", "The bag, such as drive_1")}}), g_READS),
+            bag_info);
     }
 
     mcp::Resource graph;
@@ -2674,7 +2898,7 @@ std::string server_instructions(const Options& options) {
     if (options.read_only) {
         text +=
             " This server is read-only: it does not publish, call services, send goals, set "
-            "parameters, change lifecycle states or start programs.";
+            "parameters, change lifecycle states, start programs or record bags.";
         return text;
     }
     text +=

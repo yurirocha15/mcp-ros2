@@ -63,7 +63,9 @@ std::string usage(std::string_view program) {
         << "Options:\n"
         << "  --read-only                Leave out the tools that change the system: publish,\n"
         << "                             call_service, send_action_goal, cancel_action_goal,\n"
-        << "                             action_goal_status and set_parameters\n"
+        << "                             action_goal_status, set_parameters,\n"
+        << "                             lifecycle_transition, bag_record and those of\n"
+        << "                             --allow-launch\n"
         << "  --node-name=<name>         The server's node name (default: mcp_ros2)\n"
         << "  --allow=<pattern>          Let the tools that change the system touch only\n"
         << "                             matching names; repeat for more. * matches within a\n"
@@ -73,6 +75,8 @@ std::string usage(std::string_view program) {
         << "                             of installed packages, and stop them; --allow and\n"
         << "                             --deny patterns then also apply to package names, as\n"
         << "                             /package\n"
+        << "  --bag-dir=<dir>            Add bag_record and bag_info, which record bags into\n"
+        << "                             <dir> and describe them\n"
         << "  --max-array=<n>            Shorten arrays longer than this in returned messages\n"
         << "                             (default: 64)\n"
         << "  --log-buffer=<n>           /rosout messages kept for get_logs; 0 leaves out\n"
@@ -135,6 +139,11 @@ ParseResult parse_options(const std::vector<std::string>& args) {
             options.read_only = true;
         } else if (arg == "--allow-launch") {
             options.allow_launch = true;
+        } else if (auto value = value_of("--bag-dir=")) {
+            if (value->empty()) {
+                return error("--bag-dir needs a directory");
+            }
+            options.bag_dir = std::string(*value);
         } else if (auto value = value_of("--log-buffer=")) {
             const auto parsed = parse_number<std::size_t>(*value);
             if (!parsed || *parsed > 100000) {

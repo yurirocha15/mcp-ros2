@@ -21,16 +21,18 @@ TEST(OptionsTest, DefaultsToStdioReadWrite) {
     EXPECT_EQ(result.options->max_array, 64U);
     EXPECT_FALSE(result.options->allow_launch);
     EXPECT_EQ(result.options->log_buffer, 1000U);
+    EXPECT_TRUE(result.options->bag_dir.empty());
 }
 
 TEST(OptionsTest, ParsesEveryOption) {
     const auto result = parse({"--read-only", "--node-name=agent_bridge", "--max-array=8",
                                "--transport=http", "--host=127.0.0.2", "--port=8080", "--token=secret",
-                               "--allow-launch", "--log-buffer=0"});
+                               "--allow-launch", "--log-buffer=0", "--bag-dir=bags"});
     ASSERT_TRUE(result.options) << result.message;
     EXPECT_TRUE(result.options->read_only);
     EXPECT_TRUE(result.options->allow_launch);
     EXPECT_EQ(result.options->log_buffer, 0U);
+    EXPECT_EQ(result.options->bag_dir, std::filesystem::path("bags"));
     EXPECT_EQ(result.options->node_name, "agent_bridge");
     EXPECT_EQ(result.options->max_array, 8U);
     EXPECT_EQ(result.options->transport, Transport::eHttp);
@@ -69,8 +71,8 @@ TEST(OptionsTest, RejectsBadValues) {
     for (const char* bad :
          {"--node-name=has-dash", "--node-name=9lives", "--max-array=0", "--port=0",
           "--transport=pigeon", "--host=", "--frobnicate", "--allow=", "--deny=", "--discovery-wait=-1",
-          "--discovery-wait=soon", "--resource-wait=301", "--notify-interval=x",
-          "--tls-client-ca=", "--log-buffer=100001", "--log-buffer=-1", "--allow-launch=yes"}) {
+          "--discovery-wait=soon", "--resource-wait=301", "--notify-interval=x", "--tls-client-ca=",
+          "--log-buffer=100001", "--log-buffer=-1", "--allow-launch=yes", "--bag-dir="}) {
         const auto result = parse({bad});
         EXPECT_FALSE(result.options) << bad;
         EXPECT_EQ(result.exit_code, 2) << bad;

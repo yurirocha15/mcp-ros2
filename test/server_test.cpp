@@ -1064,8 +1064,12 @@ TEST_F(ServerTest, ListsInterfaceTypes) {
 TEST_F(ServerTest, StartsProgramsOnlyWhenAllowed) {
     const std::vector<std::string> starting{"list_launchables", "launch", "run", "list_processes",
                                             "stop_process"};
+    const std::vector<std::string> bags{"bag_record", "bag_info"};
     connect();
     for (const auto& name : starting) {
+        EXPECT_FALSE(has_tool(name)) << name;
+    }
+    for (const auto& name : bags) {
         EXPECT_FALSE(has_tool(name)) << name;
     }
     connect({"--allow-launch", "--read-only"});
@@ -1075,6 +1079,22 @@ TEST_F(ServerTest, StartsProgramsOnlyWhenAllowed) {
     connect({"--allow-launch"});
     for (const auto& name : starting) {
         EXPECT_TRUE(has_tool(name)) << name;
+    }
+    for (const auto& name : bags) {
+        EXPECT_FALSE(has_tool(name)) << name;
+    }
+
+    // Bags need only a directory; a recording without a duration is stopped with stop_process.
+    const std::string bag_dir = "--bag-dir=" + std::filesystem::temp_directory_path().string();
+    connect({bag_dir});
+    for (const char* name : {"bag_record", "bag_info", "list_processes", "stop_process"}) {
+        EXPECT_TRUE(has_tool(name)) << name;
+    }
+    EXPECT_FALSE(has_tool("launch"));
+    connect({bag_dir, "--read-only"});
+    EXPECT_TRUE(has_tool("bag_info"));
+    for (const char* name : {"bag_record", "list_processes", "stop_process"}) {
+        EXPECT_FALSE(has_tool(name)) << name;
     }
 }
 
@@ -1236,6 +1256,43 @@ TEST_F(ServerTest, DrawsTheGraph) {
     EXPECT_FALSE(result.structuredContent.has_value());
     EXPECT_NE(call_error("view_graph", {{"node", "/nobody"}}).find("There is no node /nobody"),
               std::string::npos);
+}
+
+TEST_F(ServerTest, RecordsBags) {
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("mcp_ros2_bags_" + std::to_string(std::random_device{}()));
+    std::filesystem::create_directories(dir);
+    connect({"--bag-dir=" + dir.string()});
+    const json recorded =
+        call("bag_record", {{"topics", {"/chatter"}}, {"name", "drive_1"}, {"duration", 3}});
+    const std::string shown = recorded.dump(2);
+    EXPECT_EQ(recorded["path"], (dir / "drive_1").string()) << shown;
+    EXPECT_FALSE(recorded.contains("note")) << shown;
+    EXPECT_TRUE(has_output(recorded["info"], "/chatter")) << shown;
+
+    const json bags = call("bag_info");
+    ASSERT_EQ(bags["bags"].size(), 1U) << bags.dump();
+    EXPECT_EQ(bags["bags"][0]["name"], "drive_1");
+    EXPECT_GT(bags["bags"][0]["bytes"], 0);
+    EXPECT_TRUE(has_output(call("bag_info", {{"name", "drive_1"}})["info"], "std_msgs/msg/String"));
+
+    // Without a duration, it records until stop_process stops it.
+    const json started = call("bag_record", {{"topics", {"/chatter"}}, {"name", "drive_2"}});
+    EXPECT_EQ(started["status"], "running") << started.dump(2);
+    const json stopped = call("stop_process", {{"id", started["id"]}});
+    EXPECT_EQ(stopped["status"], "exited") << stopped.dump(2);
+    EXPECT_TRUE(has_output(call("bag_info", {{"name", "drive_2"}})["info"], "/chatter"));
+
+    EXPECT_NE(call_error("bag_record", {{"topics", {"/chatter"}}, {"name", "drive_1"}}).find("already"),
+              std::string::npos);
+    EXPECT_NE(call_error("bag_record", {{"topics", {"/chatter"}}, {"name", "../up"}})
+                  .find("is not a bag name"),
+              std::string::npos);
+    EXPECT_NE(call_error("bag_record", {{"name", "x"}}).find("Give topics, or all"), std::string::npos);
+    EXPECT_NE(call_error("bag_info", {{"name", "nothing"}}).find("There is no bag nothing"),
+              std::string::npos);
+    client_.reset();
+    std::filesystem::remove_all(dir);
 }
 
 TEST(HttpsServerTest, ServesHttpsToClientsWithTheToken) {

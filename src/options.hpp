@@ -26,7 +26,8 @@ struct Options {
     /// Name of the server's ROS node.
     std::string node_name = "mcp_ros2";
     /// Omits the tools that change the system (publish, call_service, send_action_goal,
-    /// cancel_action_goal, set_parameters) and action_goal_status, which reports on sent goals.
+    /// cancel_action_goal, set_parameters, lifecycle_transition, bag_record and those allow_launch
+    /// adds) and action_goal_status, which reports on sent goals.
     bool read_only = false;
     /// Arrays longer than this are truncated in returned messages.
     std::size_t max_array = 64;
@@ -36,6 +37,9 @@ struct Options {
     /// Adds the tools that start and stop programs (list_launchables, launch, run, list_processes
     /// and stop_process), unless read_only is set.
     bool allow_launch = false;
+    /// Where bag_record writes bags and bag_info finds them. The bag tools exist only when it is
+    /// set, and bag_record only without read_only.
+    std::filesystem::path bag_dir;
     /// How many /rosout messages get_logs keeps; 0 turns it off.
     std::size_t log_buffer = 1000;
 
