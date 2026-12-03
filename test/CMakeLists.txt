@@ -36,3 +36,7 @@ target_compile_definitions(
   PRIVATE MCP_ROS2_BINARY="$<TARGET_FILE:mcp_ros2>"
           MCP_ROS2_TEST_PROGRAM="$<TARGET_FILE:mcp_ros2_test_program>")
 add_dependencies(mcp_ros2_server_tests mcp_ros2 mcp_ros2_test_program)
+if(MSVC)
+  # The server tests need more sections than an object file holds by default.
+  target_compile_options(mcp_ros2_server_tests PRIVATE /bigobj)
+endif()
