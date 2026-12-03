@@ -1605,8 +1605,16 @@ mcp::Task<json> run_executable(mcp::Context& ctx, Tools tools, json args) {
     const std::string package = required_string(args, "package");
     const std::string executable = required_string(args, "executable");
     tools->access.check("run", "/" + package);
-    check_executable(package, executable);
+    [[maybe_unused]] const auto path = find_executable(package, executable);
+#ifdef _WIN32
+    // ros2 run knows how to start each kind of executable on Windows, and the job the server puts
+    // it in stops the executable with it.
     std::vector<std::string> command{"ros2", "run", package, executable};
+#else
+    // Started directly, the node gets the interrupt that the server's exit sends to the program
+    // (see Process); ros2 run would get it instead and keep waiting for the node.
+    std::vector<std::string> command{path.string()};
+#endif
     if (const auto it = args.find("arguments"); it != args.end() && it->is_array()) {
         for (const json& arg : *it) {
             if (!arg.is_string()) {
@@ -2253,9 +2261,9 @@ RosTools::RosTools(mcp::Server& server, Ros& ros, const Options& options, Spawn 
                  g_ACTS),
             launch);
         add(tool("run", "Start an executable",
-                 "Starts ros2 run with a package's executable, and keeps it running. Returns its first "
-                 "output; list_processes shows more, and stop_process stops it. This acts on the "
-                 "running system.",
+                 "Starts a package's executable, as ros2 run does, and keeps it running. Returns its "
+                 "first output; list_processes shows more, and stop_process stops it. This acts on "
+                 "the running system.",
                  object_schema(
                      {{"package", property("string", "The package, such as turtlesim")},
                       {"executable", property("string", "The executable, such as turtlesim_node")},

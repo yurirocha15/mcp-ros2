@@ -176,17 +176,25 @@ std::map<std::string, Launchables> installed_launchables() {
     return out;
 }
 
-void check_executable(const std::string& package, const std::string& name) {
-    const fs::path prefix = prefix_of(package);
-    const auto names = executables_in(prefix / "lib" / package);
-    if (std::find(names.begin(), names.end(), name) == names.end()) {
-        std::string list;
-        for (const auto& known : names) {
-            list += (list.empty() ? "" : ", ") + known;
+fs::path find_executable(const std::string& package, const std::string& name) {
+    const fs::path directory = prefix_of(package) / "lib" / package;
+    std::error_code error;
+    if (fs::is_directory(directory, error)) {
+        for (fs::recursive_directory_iterator
+                 it(directory, fs::directory_options::skip_permission_denied, error),
+             end;
+             !error && it != end; it.increment(error)) {
+            if (executable_name(*it) == name) {
+                return it->path();
+            }
         }
-        throw PackageError("The package " + package + " has no executable " + name +
-                           (list.empty() ? std::string("; it has none") : "; it has " + list));
     }
+    std::string list;
+    for (const auto& known : executables_in(directory)) {
+        list += (list.empty() ? "" : ", ") + known;
+    }
+    throw PackageError("The package " + package + " has no executable " + name +
+                       (list.empty() ? std::string("; it has none") : "; it has " + list));
 }
 
 void check_launch_file(const std::string& package, const std::string& file) {

@@ -458,6 +458,9 @@ class Child {
         CloseHandle(process_.hThread);
         CloseHandle(process_.hProcess);
 #else
+        if (killed_) {
+            return;
+        }
         ::kill(pid_, SIGINT);
         int status = 0;
         for (int i = 0; i < 100; ++i) {
@@ -474,11 +477,25 @@ class Child {
     Child(const Child&) = delete;
     Child& operator=(const Child&) = delete;
 
+    /// Ends the process at once, as a crash does, and waits until it has ended.
+    void kill() {
+#ifdef _WIN32
+        TerminateProcess(process_.hProcess, 1);
+        WaitForSingleObject(process_.hProcess, INFINITE);
+#else
+        ::kill(pid_, SIGKILL);
+        int status = 0;
+        ::waitpid(pid_, &status, 0);
+        killed_ = true;
+#endif
+    }
+
    private:
 #ifdef _WIN32
     PROCESS_INFORMATION process_{};
 #else
     pid_t pid_ = -1;
+    bool killed_ = false;
 #endif
 };
 
@@ -1122,5 +1139,69 @@ TEST(HttpsServerTest, ServesHttpsToClientsWithTheToken) {
     EXPECT_ANY_THROW(client_with("wrong")->sync().connect("mcp-ros2-test", "1.0.0"));
     std::filesystem::remove_all(dir);
 }
+
+#if defined(__linux__) || defined(_WIN32)
+/// Whether the process @p pid runs; one that ended but was not reaped yet does not.
+bool running(long pid) {
+#ifdef _WIN32
+    HANDLE process = OpenProcess(SYNCHRONIZE, FALSE, static_cast<DWORD>(pid));
+    if (process == nullptr) {
+        return false;
+    }
+    const bool alive = WaitForSingleObject(process, 0) == WAIT_TIMEOUT;
+    CloseHandle(process);
+    return alive;
+#else
+    std::ifstream stat("/proc/" + std::to_string(pid) + "/stat");
+    std::string line;
+    if (!std::getline(stat, line)) {
+        return false;
+    }
+    const std::size_t name_end = line.rfind(')');
+    return name_end != std::string::npos && name_end + 2 < line.size() && line[name_end + 2] != 'Z';
+#endif
+}
+
+TEST(ServerExitTest, StopsWhatRunStartedWhenKilled) {
+    const FakePackage package;
+    const std::uint16_t port = free_port();
+    Child server(
+        {MCP_ROS2_BINARY, "--transport=http", "--port=" + std::to_string(port), "--allow-launch"});
+    std::unique_ptr<mcp::Client> client;
+    ASSERT_TRUE(wait_for([&] {
+        try {
+            auto attempt = std::make_unique<mcp::Client>(
+                mcp::Endpoint::http("http://127.0.0.1:" + std::to_string(port) + "/mcp"));
+            attempt->sync().connect("mcp-ros2-test", "1.0.0");
+            client = std::move(attempt);
+            return true;
+        } catch (const std::exception&) {
+            return false;
+        }
+    })) << "the server did not come up";
+    const mcp::CallToolResult result =
+        client->sync().call_tool("run", {{"package", FakePackage::g_NAME},
+                                         {"executable", FakePackage::executable()},
+                                         {"arguments", {"wait"}},
+                                         {"watch", 0}});
+    ASSERT_FALSE(result.isError.value_or(false)) << mcp::result_text(result);
+    const json started = result.structuredContent.value_or(json::object());
+    const long pid = started.value("pid", 0L);
+    ASSERT_GT(pid, 0) << started.dump();
+    // The server is killed only once the program runs and has printed ready.
+    const auto output = [&client, &started] {
+        return client->sync()
+            .call_tool("list_processes", {{"id", started.at("id")}})
+            .structuredContent.value_or(json::object())
+            .value("output", json::array());
+    };
+    ASSERT_TRUE(wait_for([&] { return has_output(output(), "ready"); })) << output().dump();
+    ASSERT_TRUE(running(pid));
+    client.reset();
+
+    server.kill();
+    EXPECT_TRUE(wait_for([pid] { return !running(pid); })) << "the program outlived the server";
+}
+#endif
 
 }  // namespace

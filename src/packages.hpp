@@ -3,6 +3,7 @@
 // Installed packages, as the ament index lists them: their interface types, and the executables
 // and launch files that `ros2 run` and `ros2 launch` can start.
 
+#include <filesystem>
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -31,8 +32,9 @@ std::map<std::string, Launchables> installed_launchables();
 /// The executables and launch files of @p package. Throws PackageError when it is not installed.
 Launchables launchables_of(const std::string& package);
 
-/// Throws PackageError unless @p package has the executable @p name.
-void check_executable(const std::string& package, const std::string& name);
+/// The path of @p package's executable @p name, found where `ros2 run` looks for it; throws
+/// PackageError when the package has none of that name.
+std::filesystem::path find_executable(const std::string& package, const std::string& name);
 
 /// Throws PackageError unless @p package has exactly one file named @p file under its share
 /// directory, which is how `ros2 launch` finds a launch file given by name.

@@ -91,16 +91,18 @@ TEST_F(PackagesTest, ListsExecutablesAndLaunchFiles) {
 }
 
 TEST_F(PackagesTest, ChecksWhatWillBeStarted) {
-    EXPECT_NO_THROW(mcp_ros2::check_executable("fake_pkg", "tool"));
+    const auto tool = mcp_ros2::find_executable("fake_pkg", "tool");
+    EXPECT_EQ(tool.stem(), "tool");
+    EXPECT_EQ(tool.parent_path().filename(), "fake_pkg");
     try {
-        mcp_ros2::check_executable("fake_pkg", "nope");
+        (void)mcp_ros2::find_executable("fake_pkg", "nope");
         ADD_FAILURE() << "nope is no executable";
     } catch (const mcp_ros2::PackageError& error) {
         EXPECT_NE(std::string(error.what()).find("has no executable nope; it has tool"),
                   std::string::npos)
             << error.what();
     }
-    EXPECT_THROW(mcp_ros2::check_executable("fake_pkg", "data.txt"), mcp_ros2::PackageError);
+    EXPECT_THROW((void)mcp_ros2::find_executable("fake_pkg", "data.txt"), mcp_ros2::PackageError);
 
     EXPECT_NO_THROW(mcp_ros2::check_launch_file("fake_pkg", "demo.launch.py"));
     EXPECT_THROW(mcp_ros2::check_launch_file("fake_pkg", "missing.launch.py"), mcp_ros2::PackageError);

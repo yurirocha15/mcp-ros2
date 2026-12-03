@@ -77,7 +77,7 @@ With `--allow-launch`, the server also has tools that start and stop programs:
 | --- | --- |
 | `list_launchables` | The executables and launch files of the installed packages. |
 | `launch` | Starts `ros2 launch` with a package's launch file and keeps it running. |
-| `run` | Starts `ros2 run` with a package's executable and keeps it running. |
+| `run` | Starts a package's executable, as `ros2 run` does, and keeps it running. |
 | `list_processes` | The programs started: whether they still run, their exit code and their newest output. |
 | `stop_process` | Stops a started program and the processes it started, as Ctrl-C does, then forcibly. |
 

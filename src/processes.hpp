@@ -24,7 +24,8 @@ class ProcessError : public std::runtime_error {
 
 /// A started program and the processes it starts in turn: one process group on POSIX, one job on
 /// Windows. Its standard output and error are kept as lines. Destruction kills what is left. On
-/// Linux the program is also interrupted when the server exits without destroying it.
+/// Linux the program itself, but not what it starts, is also interrupted when the server exits
+/// without destroying it, as when it is killed; on Windows the job stops everything then.
 class Process {
    public:
     /// Starts @p argv, with standard input empty. A program name without a directory is looked up
