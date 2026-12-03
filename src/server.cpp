@@ -63,6 +63,11 @@ constexpr double g_LOG_CHECK_SECONDS = 300;
 constexpr std::size_t g_CONFIRM_TEXT = 2000;
 /// The most completion values MCP lets a server return at once.
 constexpr std::size_t g_MAX_COMPLETIONS = 100;
+/// The type of a bag recorder's stop service.
+constexpr const char* g_RECORDER_STOP_TYPE = "rosbag2_interfaces/srv/Stop";
+/// How long shutdown waits for recorders to finish their bags. MCP clients end a server that does
+/// not exit soon after its input closes; the C++ SDK's client waits 2 s.
+constexpr auto g_RECORDER_STOP_WAIT = std::chrono::seconds(2);
 
 const std::string g_GRAPH_URI = "ros://graph";
 const std::string g_TOPIC_URI = "ros://topic";
@@ -367,6 +372,49 @@ json image_result(const EncodedImage& image, const json& details) {
         {"structuredContent", details}};
 }
 
+/// Asks a recorder that bag_record started to stop recording, which finishes the bag. An interrupt
+/// finishes it too, but on Windows it reaches the recorder only through a console that the server
+/// shares with it.
+class RecorderStop {
+   public:
+    /// For the recorder node @p node, such as mcp_ros2_recorder_1. The client is made at once, so
+    /// that it has found the recorder's service when the recording is to stop.
+    RecorderStop(Ros& ros, const std::string& node) : ros_(ros) {
+        try {
+            const std::string service = "/" + node + "/stop";
+            type_ = ros.service_type(service, std::string(g_RECORDER_STOP_TYPE));
+            client_ = ros.new_service_client(service, *type_);
+        } catch (const std::exception&) {
+            // Without the service type, stopping the process is all that is left.
+        }
+    }
+
+    /// Sends the request once the recorder offers its service. True once the recorder has
+    /// answered, or when it cannot be asked.
+    bool done() {
+        const std::lock_guard lock(mutex_);
+        try {
+            if (client_ && !call_) {
+                if (!client_->service_is_ready()) {
+                    return false;
+                }
+                call_ = ros_.call(client_, type_, json::object());
+            }
+        } catch (const std::exception&) {
+            // Stopping the process is all that is left.
+            client_.reset();
+        }
+        return !client_ || (call_ && is_ready(call_->response));
+    }
+
+   private:
+    Ros& ros_;
+    std::mutex mutex_;
+    std::shared_ptr<const ServiceType> type_;
+    rclcpp::GenericClient::SharedPtr client_;
+    std::optional<ServiceCall> call_;
+};
+
 }  // namespace
 
 /// State shared by the tool handlers: the ROS bridge, the access rules, the goals sent with
@@ -379,15 +427,16 @@ struct RosTools::Shared {
         Clock::time_point sent;
     };
 
-    /// A program started with launch or run.
+    /// A program started with launch, run or bag_record.
     struct Started {
         std::string id;
-        std::string kind;  ///< "launch" or "run".
+        std::string kind;  ///< "launch", "run" or "bag".
         std::string package;
-        std::string target;  ///< The launch file or executable.
+        std::string target;  ///< The launch file, executable or bag.
         std::vector<std::string> command;
         Clock::time_point started;
         std::shared_ptr<Process> process;
+        std::shared_ptr<RecorderStop> recorder;  ///< For a recording.
     };
 
     Shared(Ros& ros_ref, const Options& options)
@@ -395,7 +444,14 @@ struct RosTools::Shared {
           access(options.allow, options.deny),
           discovery_wait(options.discovery_wait),
           confirm(options.confirm),
-          bag_dir(options.bag_dir) {}
+          bag_dir(options.bag_dir),
+          node_name(options.node_name) {}
+
+    /// A node name for the recorder of a new recording, such as mcp_ros2_recorder_1.
+    std::string recorder_name() {
+        const std::lock_guard lock(mutex_);
+        return node_name + "_recorder_" + std::to_string(++recorder_count_);
+    }
 
     /// Throws when g_MAX_RUNNING started programs are still running.
     void check_room() {
@@ -454,6 +510,20 @@ struct RosTools::Shared {
                 std::this_thread::sleep_for(std::chrono::milliseconds(50));
             }
         };
+        // Recordings first, through their recorders, so that their bags are finished.
+        const auto recorders_done = [&all] {
+            bool done = true;
+            for (const Started& kept : all) {
+                if (kept.recorder && kept.process->running()) {
+                    done = kept.recorder->done() && done;
+                }
+            }
+            return done;
+        };
+        const auto recorders_deadline = Clock::now() + g_RECORDER_STOP_WAIT;
+        while (!recorders_done() && Clock::now() < recorders_deadline) {
+            std::this_thread::sleep_for(g_POLL_INTERVAL);
+        }
         for (Started& kept : all) {
             if (kept.process->alive()) {
                 kept.process->interrupt();
@@ -503,12 +573,15 @@ struct RosTools::Shared {
     const bool confirm;
     /// Where bag_record writes bags.
     const std::filesystem::path bag_dir;
+    /// The server's node name, which recorder names start with.
+    const std::string node_name;
 
    private:
     std::mutex mutex_;
     std::deque<Goal> goals_;
     std::deque<Started> processes_;
     std::size_t process_count_ = 0;
+    std::size_t recorder_count_ = 0;
 };
 
 namespace {
@@ -1975,7 +2048,8 @@ json process_json(const RosTools::Shared::Started& started, std::size_t lines) {
 
 /// Starts @p command and keeps it under a new ID.
 RosTools::Shared::Started spawn(RosTools::Shared& tools, std::string kind, std::string package,
-                                std::string target, const std::vector<std::string>& command) {
+                                std::string target, const std::vector<std::string>& command,
+                                std::shared_ptr<RecorderStop> recorder = nullptr) {
     tools.check_room();
     RosTools::Shared::Started started{{},
                                       std::move(kind),
@@ -1983,14 +2057,17 @@ RosTools::Shared::Started spawn(RosTools::Shared& tools, std::string kind, std::
                                       std::move(target),
                                       command,
                                       Clock::now(),
-                                      std::make_shared<Process>(command)};
+                                      std::make_shared<Process>(command),
+                                      std::move(recorder)};
     started.id = tools.add_process(started);
     return started;
 }
 
 mcp::Task<json> start_program(mcp::Context& ctx, Tools tools, std::string kind, std::string package,
-                              std::string target, std::vector<std::string> command, double watch) {
-    const auto started = spawn(*tools, std::move(kind), std::move(package), std::move(target), command);
+                              std::string target, std::vector<std::string> command, double watch,
+                              std::shared_ptr<RecorderStop> recorder = nullptr) {
+    const auto started = spawn(*tools, std::move(kind), std::move(package), std::move(target), command,
+                               std::move(recorder));
     // Watch it for a moment, so that a program that fails at once shows why.
     Process& process = *started.process;
     co_await wait_until(ctx, Clock::now() + seconds(watch), [&process] { return !process.running(); });
@@ -2100,6 +2177,17 @@ mcp::Task<std::string> stop(mcp::Context& ctx, Process& process, double timeout)
     co_return std::string("kill");
 }
 
+/// Stops @p started as stop() does. A recording's recorder is first asked, for at most @p timeout
+/// seconds, to stop recording, which finishes the bag.
+mcp::Task<std::string> stop_started(mcp::Context& ctx, RosTools::Shared::Started started,
+                                    double timeout) {
+    if (started.recorder && started.process->running()) {
+        co_await wait_until(ctx, Clock::now() + seconds(timeout),
+                            [&started] { return started.recorder->done(); });
+    }
+    co_return co_await stop(ctx, *started.process, timeout);
+}
+
 mcp::Task<json> stop_process(mcp::Context& ctx, Tools tools, json args) {
     const auto started = started_program(*tools, required_string(args, "id"));
     // A recording reads topics, which --allow does not limit.
@@ -2113,7 +2201,7 @@ mcp::Task<json> stop_process(mcp::Context& ctx, Tools tools, json args) {
         out["note"] = "It had already exited.";
         co_return out;
     }
-    const std::string how = co_await stop(ctx, process, timeout);
+    const std::string how = co_await stop_started(ctx, started, timeout);
     json out = process_json(started, 20);
     if (!how.empty()) {
         out["stopped_by"] = how;
@@ -2204,7 +2292,9 @@ mcp::Task<json> bag_record(mcp::Context& ctx, Tools tools, json args) {
                                     " already; give another name");
     }
     const auto duration = number_arg(args, "duration", 0.5, 86400);
+    const std::string recorder = tools->recorder_name();
     std::vector<std::string> command{"ros2", "bag", "record", "--output", path.string()};
+    command.insert(command.end(), {"--node-name", recorder});
     if (all) {
         command.emplace_back("--all-topics");
     } else {
@@ -2217,11 +2307,13 @@ mcp::Task<json> bag_record(mcp::Context& ctx, Tools tools, json args) {
                          (duration ? " for " + number_text(*duration) + " s"
                                    : std::string(", until stop_process stops it")));
     std::filesystem::create_directories(tools->bag_dir, error);
+    auto stopper = std::make_shared<RecorderStop>(tools->ros, recorder);
     if (!duration) {
-        co_return co_await start_program(ctx, tools, "bag", "ros2bag", name, command, 3);
+        co_return co_await start_program(ctx, tools, "bag", "ros2bag", name, command, 3,
+                                         std::move(stopper));
     }
 
-    const auto started = spawn(*tools, "bag", "ros2bag", name, command);
+    const auto started = spawn(*tools, "bag", "ros2bag", name, command, std::move(stopper));
     Process& process = *started.process;
     // The recorder takes a moment to start; the duration counts from when it says it records.
     co_await wait_until(ctx, Clock::now() + seconds(15), [&process] {
@@ -2240,7 +2332,7 @@ mcp::Task<json> bag_record(mcp::Context& ctx, Tools tools, json args) {
         });
     std::string how;
     if (process.alive()) {
-        how = co_await stop(ctx, process, 10);
+        how = co_await stop_started(ctx, started, 10);
     }
     co_await wait_until(ctx, Clock::now() + std::chrono::milliseconds(500),
                         [&process] { return process.output_ended(); });

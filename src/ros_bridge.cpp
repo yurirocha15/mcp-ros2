@@ -717,6 +717,11 @@ rclcpp::GenericClient::SharedPtr Ros::service_client(const std::string& service,
     return slot;
 }
 
+rclcpp::GenericClient::SharedPtr Ros::new_service_client(const std::string& service,
+                                                         const ServiceType& type) {
+    return node_->create_generic_client(qualified_name(service), type.name);
+}
+
 ServiceCall Ros::call(rclcpp::GenericClient::SharedPtr client, std::shared_ptr<const ServiceType> type,
                       const json& request) {
     const MessageMembers& members = *type->members->request_members_;

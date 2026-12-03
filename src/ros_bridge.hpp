@@ -211,6 +211,10 @@ class Ros {
     /// A client for @p service, reused for later calls.
     rclcpp::GenericClient::SharedPtr service_client(const std::string& service,
                                                     const ServiceType& type);
+    /// A client for @p service that only the caller keeps, for a service that goes away with its
+    /// node, such as a recorder's.
+    rclcpp::GenericClient::SharedPtr new_service_client(const std::string& service,
+                                                        const ServiceType& type);
     /// Sends @p request through @p client, which must be ready.
     ServiceCall call(rclcpp::GenericClient::SharedPtr client, std::shared_ptr<const ServiceType> type,
                      const nlohmann::json& request);

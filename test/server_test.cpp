@@ -1416,7 +1416,12 @@ TEST_F(ServerTest, RecordsBags) {
     EXPECT_NE(call_error("bag_record", {{"name", "x"}}).find("Give topics, or all"), std::string::npos);
     EXPECT_NE(call_error("bag_info", {{"name", "nothing"}}).find("There is no bag nothing"),
               std::string::npos);
+
+    // A recording still running when the server shuts down is finished too.
+    const json running = call("bag_record", {{"topics", {"/chatter"}}, {"name", "drive_3"}});
+    EXPECT_EQ(running["status"], "running") << running.dump(2);
     client_.reset();
+    EXPECT_TRUE(std::filesystem::exists(dir / "drive_3" / "metadata.yaml"));
     std::filesystem::remove_all(dir);
 }
 
