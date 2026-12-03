@@ -59,6 +59,13 @@ const std::string g_TOPIC_URI = "ros://topic";
 
 // Schemas.
 
+/// A number or integer property between @p minimum and @p maximum.
+json bounded_property(const char* type, const json& minimum, const json& maximum,
+                      const char* description) {
+    return json{
+        {"type", type}, {"minimum", minimum}, {"maximum", maximum}, {"description", description}};
+}
+
 json property(const char* type, const char* description) {
     return json{{"type", type}, {"description", description}};
 }
@@ -583,7 +590,7 @@ mcp::Task<json> echo(mcp::Context& ctx, Tools tools, json args) {
             ctx, start + seconds(*duration), [] { return false; },
             [&]() -> std::optional<Progress> {
                 const double elapsed = std::chrono::duration<double>(Clock::now() - start).count();
-                return Progress{rounded(elapsed, 1), *duration,
+                return Progress{rounded(elapsed, 1), duration,
                                 std::to_string(received()) + " messages"};
             });
     } else {
@@ -1859,24 +1866,25 @@ RosTools::RosTools(mcp::Server& server, Ros& ros, const Options& options, Spawn 
     : shared_(std::make_shared<Shared>(ros, options)),
       watches_(std::make_shared<Watches>(server, ros, std::move(spawn), options)) {
     server.set_instructions(server_instructions(options));
-    const auto add = [&server, tools = shared_](mcp::Tool definition,
+    const auto add = [&server, tools = shared_](const mcp::Tool& definition,
                                                 mcp::Task<json> (*run)(mcp::Context&, Tools, json)) {
-        server.add_tool(std::move(definition),
+        server.add_tool(definition,
                         [tools, run](mcp::Context& ctx, const json& args) -> mcp::Task<json> {
                             return run(ctx, tools, args);
                         });
     };
     // Tools whose handlers return a complete CallToolResult, such as one with an image.
     const auto add_raw = [&server, tools = shared_](
-                             mcp::Tool definition, mcp::Task<json> (*run)(mcp::Context&, Tools, json)) {
-        server.add_raw_tool(std::move(definition),
+                             const mcp::Tool& definition,
+                             mcp::Task<json> (*run)(mcp::Context&, Tools, json)) {
+        server.add_raw_tool(definition,
                             [tools, run](mcp::Context& ctx, const json& args) -> mcp::Task<json> {
                                 return run(ctx, tools, args);
                             });
     };
-    const auto add_query = [&server, tools = shared_](mcp::Tool definition, GraphQuery query) {
+    const auto add_query = [&server, tools = shared_](const mcp::Tool& definition, GraphQuery query) {
         server.add_tool(
-            std::move(definition),
+            definition,
             [tools, query = std::move(query)](mcp::Context& ctx, const json& args) -> mcp::Task<json> {
                 return query_graph(ctx, tools, query, args);
             });
@@ -1956,22 +1964,13 @@ RosTools::RosTools(mcp::Server& server, Ros& ros, const Options& options, Spawn 
                     {"description", "Several topics to read at once, instead of topic"}}},
                   {"type", property("string", "The message type, when no node uses the topic yet")},
                   {"count",
-                   {{"type", "integer"},
-                    {"minimum", 1},
-                    {"maximum", 100},
-                    {"description",
-                     "How many messages to wait for on each topic (default 1); with duration, the "
-                     "most to return of each, the newest (default 100)"}}},
-                  {"duration",
-                   {{"type", "number"},
-                    {"minimum", 0.1},
-                    {"maximum", 300},
-                    {"description", "Listen this many seconds and return what arrived"}}},
-                  {"timeout",
-                   {{"type", "number"},
-                    {"minimum", 0.1},
-                    {"maximum", 300},
-                    {"description", "Seconds to wait without duration (default 5)"}}},
+                   bounded_property("integer", 1, 100,
+                                    "How many messages to wait for on each topic (default 1); with "
+                                    "duration, the most to return of each, the newest (default 100)")},
+                  {"duration", bounded_property("number", 0.1, 300,
+                                                "Listen this many seconds and return what arrived")},
+                  {"timeout", bounded_property("number", 0.1, 300,
+                                               "Seconds to wait without duration (default 5)")},
                   {"field", property("string",
                                      "A dotted path into each message, such as "
                                      "pose.position or ranges.0")},
@@ -1988,11 +1987,7 @@ RosTools::RosTools(mcp::Server& server, Ros& ros, const Options& options, Spawn 
              object_schema(
                  {{"topic", property("string", "The topic, such as /scan")},
                   {"type", property("string", "The message type, when no node uses the topic yet")},
-                  {"seconds",
-                   {{"type", "number"},
-                    {"minimum", 0.5},
-                    {"maximum", 60},
-                    {"description", "How long to listen (default 5)"}}},
+                  {"seconds", bounded_property("number", 0.5, 60, "How long to listen (default 5)")},
                   {"qos", qos_property()}},
                  {"topic"}),
              g_READS),
@@ -2008,21 +2003,15 @@ RosTools::RosTools(mcp::Server& server, Ros& ros, const Options& options, Spawn 
                   {"source_frame",
                    property("string", "The frame whose pose to look up, such as base_link")},
                   {"timeout",
-                   {{"type", "number"},
-                    {"minimum", 0},
-                    {"maximum", 60},
-                    {"description", "Seconds to wait for the transform (default 2)"}}}},
+                   bounded_property("number", 0, 60, "Seconds to wait for the transform (default 2)")}},
                  {"target_frame", "source_frame"}),
              g_READS),
         lookup_transform);
     add(tool("list_frames", "List frames",
              "The coordinate frames heard of on /tf and /tf_static. The first call listens for "
              "wait seconds to hear them.",
-             object_schema({{"wait",
-                             {{"type", "number"},
-                              {"minimum", 0},
-                              {"maximum", 30},
-                              {"description", "Seconds to listen first (default 1)"}}}}),
+             object_schema(
+                 {{"wait", bounded_property("number", 0, 30, "Seconds to listen first (default 1)")}}),
              g_READS),
         list_frames);
 
@@ -2032,26 +2021,18 @@ RosTools::RosTools(mcp::Server& server, Ros& ros, const Options& options, Spawn 
              "descriptions, allowed ranges and whether they are read-only.",
              object_schema({{"node", property("string", "The node, such as /turtlesim")},
                             {"names", string_list_property("The parameters to read (default: all)")},
-                            {"timeout",
-                             {{"type", "number"},
-                              {"minimum", 0.1},
-                              {"maximum", 60},
-                              {"description", "Seconds to wait for the node (default 5)"}}}},
+                            {"timeout", bounded_property("number", 0.1, 60,
+                                                         "Seconds to wait for the node (default 5)")}},
                            {"node"}),
              g_READS),
         get_parameters);
 
     // Pictures.
-    const json timeout_property{{"type", "number"},
-                                {"minimum", 0.1},
-                                {"maximum", 300},
-                                {"description", "Seconds to wait for a message (default 5)"}};
-    const json max_size_property{
-        {"type", "integer"},
-        {"minimum", 16},
-        {"maximum", 4096},
-        {"description",
-         "Scale the picture down so that its longer side is at most this (default 1024)"}};
+    const json timeout_property =
+        bounded_property("number", 0.1, 300, "Seconds to wait for a message (default 5)");
+    const json max_size_property = bounded_property(
+        "integer", 16, 4096,
+        "Scale the picture down so that its longer side is at most this (default 1024)");
     add_raw(tool("view_image", "View a camera image",
                  "The next image on a sensor_msgs/msg/Image or CompressedImage topic, as an image you "
                  "can see. Raw images become PNG, scaled down to max_size; depth images (16UC1, 32FC1) "
@@ -2082,15 +2063,10 @@ RosTools::RosTools(mcp::Server& server, Ros& ros, const Options& options, Spawn 
              object_schema(
                  {{"topic", property("string", "The topic, such as /points")},
                   {"range",
-                   {{"type", "number"},
-                    {"minimum", 0.5},
-                    {"maximum", 1000},
-                    {"description", "Meters shown in each direction from the origin (default 10)"}}},
-                  {"size",
-                   {{"type", "integer"},
-                    {"minimum", 64},
-                    {"maximum", 2048},
-                    {"description", "Side of the square image in pixels (default 512)"}}},
+                   bounded_property("number", 0.5, 1000,
+                                    "Meters shown in each direction from the origin (default 10)")},
+                  {"size", bounded_property("integer", 64, 2048,
+                                            "Side of the square image in pixels (default 512)")},
                   {"z_min", property("number", "Leave out points lower than this, such as the floor")},
                   {"z_max", property("number", "Leave out points higher than this, such as a ceiling")},
                   {"timeout", timeout_property},
@@ -2113,31 +2089,24 @@ RosTools::RosTools(mcp::Server& server, Ros& ros, const Options& options, Spawn 
                      {"node", property("string",
                                        "A node, such as /controller_server, or part of a logger name")},
                      {"contains", property("string", "Only messages containing this text")},
-                     {"seconds",
-                      {{"type", "number"},
-                       {"minimum", 0.1},
-                       {"maximum", 86400},
-                       {"description", "Only messages from the last this many seconds"}}},
+                     {"seconds", bounded_property("number", 0.1, 86400,
+                                                  "Only messages from the last this many seconds")},
                      {"limit",
-                      {{"type", "integer"},
-                       {"minimum", 1},
-                       {"maximum", 1000},
-                       {"description", "The most messages to return, the newest (default 50)"}}}}),
+                      bounded_property("integer", 1, 1000,
+                                       "The most messages to return, the newest (default 50)")}}),
                 g_READS),
             get_logs);
     }
 
     // Lifecycle nodes and interface types.
-    add(tool("lifecycle_state", "Read lifecycle states",
-             "The state of a lifecycle (managed) node, such as inactive or active, and the "
-             "transitions it can take from there. Without node, the state of every lifecycle node.",
-             object_schema({{"node", property("string", "The node, such as /controller_server")},
-                            {"timeout",
-                             {{"type", "number"},
-                              {"minimum", 0.1},
-                              {"maximum", 60},
-                              {"description", "Seconds to wait for the nodes (default 5)"}}}}),
-             g_READS),
+    add(tool(
+            "lifecycle_state", "Read lifecycle states",
+            "The state of a lifecycle (managed) node, such as inactive or active, and the "
+            "transitions it can take from there. Without node, the state of every lifecycle node.",
+            object_schema({{"node", property("string", "The node, such as /controller_server")},
+                           {"timeout", bounded_property("number", 0.1, 60,
+                                                        "Seconds to wait for the nodes (default 5)")}}),
+            g_READS),
         lifecycle_state);
     add(tool("list_interfaces", "List interface types",
              "The installed message, service and action types. Without arguments, how many each "
@@ -2164,40 +2133,29 @@ RosTools::RosTools(mcp::Server& server, Ros& ros, const Options& options, Spawn 
                      {"type", property("string", "The message type, when no node uses the topic yet")},
                      {"message", property("object", "The message, such as {\"linear\": {\"x\": 0.2}}")},
                      {"times",
-                      {{"type", "integer"},
-                       {"minimum", 1},
-                       {"maximum", 1000},
-                       {"description", "How many times to publish it (default 1)"}}},
-                     {"rate",
-                      {{"type", "number"},
-                       {"minimum", 0.1},
-                       {"maximum", 1000},
-                       {"description", "Messages per second when times > 1 (default 10)"}}},
+                      bounded_property("integer", 1, 1000, "How many times to publish it (default 1)")},
+                     {"rate", bounded_property("number", 0.1, 1000,
+                                               "Messages per second when times > 1 (default 10)")},
                      {"wait_for_subscribers",
-                      {{"type", "number"},
-                       {"minimum", 0},
-                       {"maximum", 30},
-                       {"description", "Seconds to wait for a subscriber first (default 1)"}}},
+                      bounded_property("number", 0, 30,
+                                       "Seconds to wait for a subscriber first (default 1)")},
                      {"qos", qos_property()}},
                     {"topic"}),
                 g_ACTS),
             publish);
-        add(tool("call_service", "Call a service",
-                 "Calls a service and returns its response. The request is a JSON object of the "
-                 "type's request fields. This acts on the running system.",
-                 object_schema(
-                     {{"service", property("string", "The service, such as /reset")},
-                      {"type", property("string", "The service type, when the graph does not know it")},
-                      {"request", property("object", "The request fields (default: all defaults)")},
-                      {"timeout",
-                       {{"type", "number"},
-                        {"minimum", 0.1},
-                        {"maximum", 300},
-                        {"description",
-                         "Seconds to wait for the service and its response "
-                         "(default 10)"}}}},
-                     {"service"}),
-                 g_ACTS),
+        add(tool(
+                "call_service", "Call a service",
+                "Calls a service and returns its response. The request is a JSON object of the "
+                "type's request fields. This acts on the running system.",
+                object_schema(
+                    {{"service", property("string", "The service, such as /reset")},
+                     {"type", property("string", "The service type, when the graph does not know it")},
+                     {"request", property("object", "The request fields (default: all defaults)")},
+                     {"timeout", bounded_property(
+                                     "number", 0.1, 300,
+                                     "Seconds to wait for the service and its response (default 10)")}},
+                    {"service"}),
+                g_ACTS),
             call_service);
         add(tool("send_action_goal", "Send an action goal",
                  "Sends a goal to an action server and waits for its result, reporting feedback as "
@@ -2212,53 +2170,44 @@ RosTools::RosTools(mcp::Server& server, Ros& ros, const Options& options, Spawn 
                       {"goal", property("object", "The goal fields")},
                       {"wait", property("boolean", "Wait for the result (default true)")},
                       {"timeout",
-                       {{"type", "number"},
-                        {"minimum", 1},
-                        {"maximum", 3600},
-                        {"description",
-                         "Seconds to wait for acceptance and, with wait, the result "
-                         "(default 120)"}}}},
+                       bounded_property(
+                           "number", 1, 3600,
+                           "Seconds to wait for acceptance and, with wait, the result (default 120)")}},
                      {"action"}),
                  g_ACTS),
             send_action_goal);
-        add(tool("action_goal_status", "Follow an action goal",
-                 "The status, newest feedback and, once finished, result of a goal sent with wait "
-                 "false. wait waits for the goal to finish, reporting feedback as progress. Without "
-                 "goal_id, lists the goals sent that way.",
-                 object_schema(
-                     {{"goal_id", property("string", "The goal_id send_action_goal returned")},
-                      {"wait",
-                       {{"type", "number"},
-                        {"minimum", 0},
-                        {"maximum", 3600},
-                        {"description", "Seconds to wait for the goal to finish (default 0)"}}}}),
-                 g_READS),
+        add(tool(
+                "action_goal_status", "Follow an action goal",
+                "The status, newest feedback and, once finished, result of a goal sent with wait "
+                "false. wait waits for the goal to finish, reporting feedback as progress. Without "
+                "goal_id, lists the goals sent that way.",
+                object_schema(
+                    {{"goal_id", property("string", "The goal_id send_action_goal returned")},
+                     {"wait", bounded_property("number", 0, 3600,
+                                               "Seconds to wait for the goal to finish (default 0)")}}),
+                g_READS),
             action_goal_status);
-        add(tool("cancel_action_goal", "Cancel an action goal",
-                 "Asks the action server to cancel a goal sent with wait false, and waits for it to "
-                 "finish. This acts on the running system.",
-                 object_schema(
-                     {{"goal_id", property("string", "The goal_id send_action_goal returned")},
-                      {"timeout",
-                       {{"type", "number"},
-                        {"minimum", 0},
-                        {"maximum", 60},
-                        {"description", "Seconds to wait for the goal to finish (default 5)"}}}},
-                     {"goal_id"}),
-                 g_ACTS),
+        add(tool(
+                "cancel_action_goal", "Cancel an action goal",
+                "Asks the action server to cancel a goal sent with wait false, and waits for it to "
+                "finish. This acts on the running system.",
+                object_schema({{"goal_id", property("string", "The goal_id send_action_goal returned")},
+                               {"timeout", bounded_property(
+                                               "number", 0, 60,
+                                               "Seconds to wait for the goal to finish (default 5)")}},
+                              {"goal_id"}),
+                g_ACTS),
             cancel_action_goal);
         add(tool("set_parameters", "Set parameters",
                  "Sets parameters of a node. Values take the parameter's current type. This acts on "
                  "the running system.",
-                 object_schema({{"node", property("string", "The node, such as /turtlesim")},
-                                {"parameters",
-                                 property("object", "The new values, such as {\"background_r\": 255}")},
-                                {"timeout",
-                                 {{"type", "number"},
-                                  {"minimum", 0.1},
-                                  {"maximum", 60},
-                                  {"description", "Seconds to wait for the node (default 5)"}}}},
-                               {"node", "parameters"}),
+                 object_schema(
+                     {{"node", property("string", "The node, such as /turtlesim")},
+                      {"parameters",
+                       property("object", "The new values, such as {\"background_r\": 255}")},
+                      {"timeout", bounded_property("number", 0.1, 60,
+                                                   "Seconds to wait for the node (default 5)")}},
+                     {"node", "parameters"}),
                  g_ACTS),
             set_parameters);
         add(tool("lifecycle_transition", "Change a lifecycle state",
@@ -2266,24 +2215,19 @@ RosTools::RosTools(mcp::Server& server, Ros& ros, const Options& options, Spawn 
                  "deactivate, cleanup or shutdown. lifecycle_state shows the ones it can take. This "
                  "acts "
                  "on the running system: activating a controller can move a robot.",
-                 object_schema({{"node", property("string", "The node, such as /controller_server")},
-                                {"transition", property("string", "The transition, such as activate")},
-                                {"timeout",
-                                 {{"type", "number"},
-                                  {"minimum", 0.1},
-                                  {"maximum", 300},
-                                  {"description", "Seconds to wait for the node (default 30)"}}}},
-                               {"node", "transition"}),
+                 object_schema(
+                     {{"node", property("string", "The node, such as /controller_server")},
+                      {"transition", property("string", "The transition, such as activate")},
+                      {"timeout", bounded_property("number", 0.1, 300,
+                                                   "Seconds to wait for the node (default 30)")}},
+                     {"node", "transition"}),
                  g_ACTS),
             lifecycle_transition);
     }
 
     if (options.allow_launch && !options.read_only) {
-        const json watch_property{
-            {"type", "number"},
-            {"minimum", 0},
-            {"maximum", 60},
-            {"description", "Seconds to watch the program before returning (default 3)"}};
+        const json watch_property = bounded_property(
+            "number", 0, 60, "Seconds to watch the program before returning (default 3)");
         add(tool("list_launchables", "List what can be started",
                  "The executables (for run) and launch files (for launch) of the installed packages. "
                  "Without arguments, all of them, or counts per package when there are many.",
@@ -2325,24 +2269,20 @@ RosTools::RosTools(mcp::Server& server, Ros& ros, const Options& options, Spawn 
                 "list_processes", "List started programs",
                 "The programs started with launch and run: whether they still run, their exit code and "
                 "their newest output lines.",
-                object_schema({{"id", property("string", "One program's id, for more of its output")},
-                               {"lines",
-                                {{"type", "integer"},
-                                 {"minimum", 0},
-                                 {"maximum", 500},
-                                 {"description", "Output lines of each (default 5, or 50 with id)"}}}}),
+                object_schema(
+                    {{"id", property("string", "One program's id, for more of its output")},
+                     {"lines", bounded_property("integer", 0, 500,
+                                                "Output lines of each (default 5, or 50 with id)")}}),
                 g_READS),
             list_processes);
         add(tool("stop_process", "Stop a started program",
                  "Stops a program started with launch or run, and the processes it started: first as "
                  "Ctrl-C does, which lets ROS nodes shut down cleanly, then forcibly after timeout.",
-                 object_schema({{"id", property("string", "The id launch or run returned")},
-                                {"timeout",
-                                 {{"type", "number"},
-                                  {"minimum", 1},
-                                  {"maximum", 120},
-                                  {"description", "Seconds to wait for a clean stop (default 10)"}}}},
-                               {"id"}),
+                 object_schema(
+                     {{"id", property("string", "The id launch or run returned")},
+                      {"timeout", bounded_property("number", 1, 120,
+                                                   "Seconds to wait for a clean stop (default 10)")}},
+                     {"id"}),
                  g_ACTS),
             stop_process);
     }
