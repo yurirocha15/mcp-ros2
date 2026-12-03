@@ -1401,12 +1401,17 @@ TEST_F(ServerTest, RecordsBags) {
     EXPECT_GT(bags["bags"][0]["bytes"], 0);
     EXPECT_TRUE(has_output(call("bag_info", {{"name", "drive_1"}})["info"], "std_msgs/msg/String"));
 
-    // Without a duration, it records until stop_process stops it.
+    // Without a duration, it records until stop_process stops it; here once the recorder has
+    // subscribed, so that the bag lists the topic.
     const json started = call("bag_record", {{"topics", {"/chatter"}}, {"name", "drive_2"}});
     EXPECT_EQ(started["status"], "running") << started.dump(2);
+    const auto recorder = [this, &started] { return call("list_processes", {{"id", started["id"]}}); };
+    EXPECT_TRUE(wait_for([&] { return has_output(recorder()["output"], "Subscribed to topic"); }))
+        << recorder().dump(2);
     const json stopped = call("stop_process", {{"id", started["id"]}});
     EXPECT_EQ(stopped["status"], "exited") << stopped.dump(2);
-    EXPECT_TRUE(has_output(call("bag_info", {{"name", "drive_2"}})["info"], "/chatter"));
+    const json drive_2 = call("bag_info", {{"name", "drive_2"}});
+    EXPECT_TRUE(has_output(drive_2["info"], "/chatter")) << stopped.dump(2) << drive_2.dump(2);
 
     EXPECT_NE(call_error("bag_record", {{"topics", {"/chatter"}}, {"name", "drive_1"}}).find("already"),
               std::string::npos);
