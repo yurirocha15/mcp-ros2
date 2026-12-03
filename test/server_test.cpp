@@ -4,6 +4,7 @@
 
 #include "image.hpp"
 
+#include <mcp/core/async.hpp>
 #include <mcp/mcp.hpp>
 #include <mcp/transport/http_client.hpp>
 #include <mcp/transport/tls.hpp>
@@ -575,6 +576,19 @@ class ServerTest : public ::testing::Test {
         options.request_timeout = std::chrono::minutes(2);
         options.protocol = std::move(protocol);
         client_ = std::make_unique<mcp::Client>(mcp::Endpoint::stdio(command), options);
+        if (answer()) {
+            client_->on_elicitation(
+                [this](const mcp::ElicitRequestParams& params) -> mcp::Task<mcp::ElicitResult> {
+                    const auto* form = std::get_if<mcp::ElicitRequestFormParams>(&params);
+                    mcp::ElicitResult result{mcp::ElicitAction::eCancel, std::nullopt, std::nullopt};
+                    {
+                        const std::lock_guard lock(mutex_);
+                        questions_.push_back(form != nullptr ? form->message : std::string());
+                        result.action = answer_.value_or(mcp::ElicitAction::eCancel);
+                    }
+                    co_return result;
+                });
+        }
         client_->sync().connect("mcp-ros2-test", "1.0.0");
         ASSERT_TRUE(wait_for([this] {
             return contains_name(call("list_nodes")["nodes"], "/test_robot") &&
@@ -586,6 +600,24 @@ class ServerTest : public ::testing::Test {
     }
 
     void TearDown() override { client_.reset(); }
+
+    /// How the user answers when the server asks; the next connect() gives the client no way to
+    /// be asked while there is no answer.
+    void set_answer(std::optional<mcp::ElicitAction> action) {
+        const std::lock_guard lock(mutex_);
+        answer_ = action;
+    }
+
+    std::optional<mcp::ElicitAction> answer() {
+        const std::lock_guard lock(mutex_);
+        return answer_;
+    }
+
+    /// What the server asked the user so far.
+    std::vector<std::string> questions() {
+        const std::lock_guard lock(mutex_);
+        return questions_;
+    }
 
     json call(const std::string& name, const json& args = json::object()) {
         const mcp::CallToolResult result = client_->sync().call_tool(name, args);
@@ -620,6 +652,9 @@ class ServerTest : public ::testing::Test {
         return std::find(names.begin(), names.end(), name) != names.end();
     }
 
+    std::mutex mutex_;
+    std::optional<mcp::ElicitAction> answer_;
+    std::vector<std::string> questions_;
     std::unique_ptr<mcp::Client> client_;
 };
 
@@ -1256,6 +1291,51 @@ TEST_F(ServerTest, DrawsTheGraph) {
     EXPECT_FALSE(result.structuredContent.has_value());
     EXPECT_NE(call_error("view_graph", {{"node", "/nobody"}}).find("There is no node /nobody"),
               std::string::npos);
+}
+
+TEST_F(ServerTest, AsksBeforeActing) {
+    set_answer(mcp::ElicitAction::eAccept);
+    connect({"--confirm"});
+    const json called =
+        call("call_service", {{"service", "/add_two_ints"}, {"request", {{"a", 2}, {"b", 3}}}});
+    EXPECT_EQ(called["response"]["sum"], 5);
+    ASSERT_EQ(questions().size(), 1U);
+    EXPECT_NE(questions()[0].find("/add_two_ints"), std::string::npos) << questions()[0];
+    EXPECT_NE(questions()[0].find("Allow this?"), std::string::npos) << questions()[0];
+    call("list_nodes");
+    EXPECT_EQ(questions().size(), 1U) << "reading asks nothing";
+
+    set_answer(mcp::ElicitAction::eDecline);
+    EXPECT_NE(call_error("publish", {{"topic", "/commands"}, {"message", {{"linear", {{"x", 7.0}}}}}})
+                  .find("The user declined, so nothing was done"),
+              std::string::npos);
+    std::this_thread::sleep_for(500ms);
+    const auto command = g_robot->last_command();
+    EXPECT_TRUE(!command || command->linear.x != 7.0);
+    set_answer(mcp::ElicitAction::eCancel);
+    EXPECT_NE(call_error("set_parameters", {{"node", "/test_robot"}, {"parameters", {{"count", 4}}}})
+                  .find("closed the question"),
+              std::string::npos);
+    EXPECT_EQ(questions().size(), 3U);
+    EXPECT_EQ(
+        call("get_parameters", {{"node", "/test_robot"}, {"names", {"count"}}})["parameters"]["count"],
+        3);
+
+    // A client that cannot be asked gets an error instead of the action: over 2026-07-28 the
+    // call fails for the missing capability, and over earlier versions the tool says why.
+    set_answer(std::nullopt);
+    const json request{{"service", "/add_two_ints"}, {"request", {{"a", 1}, {"b", 1}}}};
+    connect({"--confirm"});
+    try {
+        const auto result = client_->sync().call_tool("call_service", request);
+        ADD_FAILURE() << "the call went ahead: " << mcp::result_text(result);
+    } catch (const std::exception& error) {
+        EXPECT_NE(std::string(error.what()).find("capability the client did not declare"),
+                  std::string::npos)
+            << error.what();
+    }
+    connect({"--confirm"}, mcp::ClientProtocol::legacy());
+    EXPECT_NE(call_error("call_service", request).find("could not ask"), std::string::npos);
 }
 
 TEST_F(ServerTest, RecordsBags) {

@@ -229,6 +229,7 @@ ros2 run mcp_ros2 mcp_ros2 --transport=http --host=0.0.0.0 \
 | `--read-only` | off | Leave out the tools that change the system, and `action_goal_status`. |
 | `--allow-launch` | off | Add the tools that start and stop programs (see [Safety](#safety)). |
 | `--bag-dir=<dir>` | none | Add `bag_record` and `bag_info`, which record bags into this directory and describe them. |
+| `--confirm` | off | Ask the user, through the client, before each call that starts or changes something (see [Safety](#safety)). |
 | `--allow=<pattern>` | any name | Let the tools that act touch only matching names; repeatable. |
 | `--deny=<pattern>` | none | Never let them touch matching names; repeatable. |
 | `--node-name=<name>` | `mcp_ros2` | The server's node name. |
@@ -272,6 +273,12 @@ ros2 run mcp_ros2 mcp_ros2 --allow=/robot1/cmd_vel --allow=/robot1/navigate_to_p
 
 The server's instructions tell the agent the rules, and a call outside them fails with a message
 that names them.
+
+`--confirm` has the server ask the user before each call that starts or changes something, such
+as "Publish on /cmd_vel (geometry_msgs/msg/Twist)" with the message, through the client's
+elicitation form. The call goes ahead only when the user accepts. Stopping a program and cancelling
+a goal never wait for an answer. It needs a client that supports elicitation; with others, these
+calls fail.
 
 `--allow-launch` lets an agent start programs: a launch file or an executable of an installed
 package, by name, with the arguments the agent gives. These can do anything a program can, such as

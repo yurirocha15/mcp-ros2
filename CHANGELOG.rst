@@ -14,3 +14,4 @@ Forthcoming
   diagnostics and logs, and ``get_diagnostics``, ``tf_tree`` and ``view_graph``.
 * With ``--bag-dir``, ``bag_record`` and ``bag_info``, which record topics into bags and describe
   them.
+* ``--confirm``, which asks the user before each call that starts or changes something.

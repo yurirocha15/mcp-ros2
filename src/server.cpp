@@ -59,6 +59,8 @@ constexpr std::size_t g_LAUNCHABLES_SHOWN = 300;
 constexpr std::size_t g_INTERFACES_SHOWN = 500;
 /// doctor reports the errors logged in this many last seconds.
 constexpr double g_LOG_CHECK_SECONDS = 300;
+/// The longest description of an action that --confirm shows the user.
+constexpr std::size_t g_CONFIRM_TEXT = 2000;
 
 const std::string g_GRAPH_URI = "ros://graph";
 const std::string g_TOPIC_URI = "ros://topic";
@@ -390,6 +392,7 @@ struct RosTools::Shared {
         : ros(ros_ref),
           access(options.allow, options.deny),
           discovery_wait(options.discovery_wait),
+          confirm(options.confirm),
           bag_dir(options.bag_dir) {}
 
     /// Throws when g_MAX_RUNNING started programs are still running.
@@ -494,6 +497,8 @@ struct RosTools::Shared {
     Ros& ros;
     const AccessRules access;
     const double discovery_wait;
+    /// Whether the user confirms each call that acts.
+    const bool confirm;
     /// Where bag_record writes bags.
     const std::filesystem::path bag_dir;
 
@@ -512,6 +517,38 @@ using Tools = std::shared_ptr<RosTools::Shared>;
 /// start include the entities discovery has found by then.
 mcp::Task<void> settle(mcp::Context& ctx, const RosTools::Shared& tools) {
     co_await wait_until(ctx, tools.ros.started() + seconds(tools.discovery_wait), [] { return false; });
+}
+
+/// With --confirm, asks the user, through the client, whether @p action may go ahead, and throws
+/// unless they accept.
+mcp::Task<void> confirm(mcp::Context& ctx, const RosTools::Shared& tools, std::string action) {
+    if (!tools.confirm) {
+        co_return;
+    }
+    if (action.size() > g_CONFIRM_TEXT) {
+        action.resize(g_CONFIRM_TEXT);
+        action += "...";
+    }
+    mcp::ElicitRequestFormParams form;
+    form.message = action + "\n\nAllow this?";
+    form.requestedSchema = json{{"type", "object"}, {"properties", json::object()}};
+    const mcp::ElicitRequestParams question = form;
+    mcp::ElicitResult answer{};
+    try {
+        answer = co_await ctx.elicit(question);
+    } catch (const std::exception& error) {
+        throw std::runtime_error(
+            std::string("This server asks the user before each call that starts or changes "
+                        "something (--confirm), and could not ask: ") +
+            error.what());
+    }
+    if (answer.action != mcp::ElicitAction::eAccept) {
+        throw std::invalid_argument(
+            std::string(answer.action == mcp::ElicitAction::eDecline
+                            ? "The user declined"
+                            : "The user closed the question without an answer") +
+            ", so nothing was done. Ask them how to go on before trying again.");
+    }
 }
 
 using GraphQuery = std::function<json(const json&)>;
@@ -722,6 +759,12 @@ mcp::Task<json> publish(mcp::Context& ctx, Tools tools, json args) {
 
     // Serialize before publishing anything, to validate the message.
     const rclcpp::SerializedMessage first = ros.serialize(*type, message);
+    co_await confirm(
+        ctx, *tools,
+        "Publish on " + topic + " (" + type->name + ")" +
+            (times > 1 ? ", " + std::to_string(times) + " times at " + number_text(rate) + " Hz"
+                       : std::string()) +
+            ":\n" + message.dump(2));
     const auto publisher = ros.publisher(topic, type, qos_arg(args));
     co_await wait_until(ctx, Clock::now() + seconds(wait),
                         [&publisher] { return publisher->get_subscription_count() > 0; });
@@ -759,6 +802,8 @@ mcp::Task<json> call_service(mcp::Context& ctx, Tools tools, json args) {
     const auto type = ros.service_type(service, string_arg(args, "type"));
     const json request = object_arg(args, "request");
     const double timeout = number_arg(args, "timeout", 0.1, 300).value_or(10);
+    co_await confirm(ctx, *tools,
+                     "Call the service " + service + " (" + type->name + ") with:\n" + request.dump(2));
     const auto deadline = Clock::now() + seconds(timeout);
 
     const auto client = ros.service_client(service, *type);
@@ -781,6 +826,9 @@ mcp::Task<json> send_action_goal(mcp::Context& ctx, Tools tools, json args) {
     const auto type = ros.action_type(action, string_arg(args, "type"));
     const json goal_fields = object_arg(args, "goal");
     const double timeout = number_arg(args, "timeout", 1, 3600).value_or(120);
+    co_await confirm(
+        ctx, *tools,
+        "Send a goal to the action " + action + " (" + type->name + "):\n" + goal_fields.dump(2));
     const auto deadline = Clock::now() + seconds(timeout);
 
     const auto client = ros.action_client(action, *type);
@@ -948,6 +996,7 @@ mcp::Task<json> set_parameters(mcp::Context& ctx, Tools tools, json args) {
         throw std::invalid_argument("parameters must name at least one parameter");
     }
     const double timeout = number_arg(args, "timeout", 0.1, 60).value_or(5);
+    co_await confirm(ctx, *tools, "Set parameters of " + node + ":\n" + wanted.dump(2));
     const auto deadline = Clock::now() + seconds(timeout);
 
     const auto client = co_await ready_parameter_client(ctx, ros, node, deadline, timeout);
@@ -1410,6 +1459,8 @@ mcp::Task<json> lifecycle_transition(mcp::Context& ctx, Tools tools, json args) 
     const std::string transition = lower(required_string(args, "transition"));
     const double timeout = number_arg(args, "timeout", 0.1, 300).value_or(30);
     co_await settle(ctx, *tools);
+    co_await confirm(ctx, *tools,
+                     "Take the transition " + transition + " of the lifecycle node " + node + ".");
     const auto deadline = Clock::now() + seconds(timeout);
 
     const auto before = co_await call_typed<GetState>(
@@ -1890,6 +1941,7 @@ mcp::Task<json> launch(mcp::Context& ctx, Tools tools, json args) {
         }
     }
     const double watch = number_arg(args, "watch", 0, 60).value_or(3);
+    co_await confirm(ctx, *tools, "Start " + joined(command, " "));
     co_return co_await start_program(ctx, tools, "launch", package, file, std::move(command), watch);
 }
 
@@ -1916,6 +1968,7 @@ mcp::Task<json> run_executable(mcp::Context& ctx, Tools tools, json args) {
         }
     }
     const double watch = number_arg(args, "watch", 0, 60).value_or(3);
+    co_await confirm(ctx, *tools, "Start " + joined(command, " "));
     co_return co_await start_program(ctx, tools, "run", package, executable, std::move(command), watch);
 }
 
@@ -2075,6 +2128,11 @@ mcp::Task<json> bag_record(mcp::Context& ctx, Tools tools, json args) {
         command.emplace_back("--topics");
         command.insert(command.end(), topics.begin(), topics.end());
     }
+    co_await confirm(ctx, *tools,
+                     "Record " + (all ? std::string("every topic") : joined(topics)) +
+                         " into the bag " + path.string() +
+                         (duration ? " for " + number_text(*duration) + " s"
+                                   : std::string(", until stop_process stops it")));
     std::filesystem::create_directories(tools->bag_dir, error);
     if (!duration) {
         co_return co_await start_program(ctx, tools, "bag", "ros2bag", name, command, 3);
@@ -2907,6 +2965,12 @@ std::string server_instructions(const Options& options) {
         "values with the user before moving real hardware.";
     if (options.allow_launch) {
         text += " Check with the user before starting drivers or controllers with launch or run.";
+    }
+    if (options.confirm) {
+        text +=
+            " Each call that starts or changes something asks the user first; stopping and "
+            "cancelling never wait for an answer. When the user declines, ask them how to go on "
+            "instead of trying another way.";
     }
     if (const AccessRules access(options.allow, options.deny); access.limited()) {
         text += " " + access.describe();

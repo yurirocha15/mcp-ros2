@@ -75,6 +75,9 @@ std::string usage(std::string_view program) {
         << "                             of installed packages, and stop them; --allow and\n"
         << "                             --deny patterns then also apply to package names, as\n"
         << "                             /package\n"
+        << "  --confirm                  Ask the user, through the MCP client, before each call\n"
+        << "                             that starts or changes something; stopping and\n"
+        << "                             cancelling never wait. Needs a client with elicitation\n"
         << "  --bag-dir=<dir>            Add bag_record and bag_info, which record bags into\n"
         << "                             <dir> and describe them\n"
         << "  --max-array=<n>            Shorten arrays longer than this in returned messages\n"
@@ -139,6 +142,8 @@ ParseResult parse_options(const std::vector<std::string>& args) {
             options.read_only = true;
         } else if (arg == "--allow-launch") {
             options.allow_launch = true;
+        } else if (arg == "--confirm") {
+            options.confirm = true;
         } else if (auto value = value_of("--bag-dir=")) {
             if (value->empty()) {
                 return error("--bag-dir needs a directory");

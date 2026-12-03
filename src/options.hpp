@@ -37,6 +37,10 @@ struct Options {
     /// Adds the tools that start and stop programs (list_launchables, launch, run, list_processes
     /// and stop_process), unless read_only is set.
     bool allow_launch = false;
+    /// Asks the user, through the client, before each call that starts or changes something:
+    /// publish, call_service, send_action_goal, set_parameters, lifecycle_transition, launch, run
+    /// and bag_record. Stopping and cancelling never wait for an answer.
+    bool confirm = false;
     /// Where bag_record writes bags and bag_info finds them. The bag tools exist only when it is
     /// set, and bag_record only without read_only.
     std::filesystem::path bag_dir;
