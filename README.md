@@ -4,37 +4,143 @@ An [MCP](https://modelcontextprotocol.io) server for ROS 2. It lets an AI agent 
 ROS 2 system and act on it: list nodes, topics, services and actions, read and publish messages,
 call services, send action goals, read and set parameters, look up transforms, see camera images,
 maps and point clouds, read logs, and manage lifecycle nodes. On request, it also starts and stops
-launch files and executables.
+launch files and executables, and records bags.
+
+![Claude Code makes MoveIt's Panda arm wave through mcp-ros2](demo/wave.gif)
+
+*Claude Code moving MoveIt's Panda arm through mcp-ros2 in the [demo container](#try-it-in-docker);
+the waits between steps are sped up.*
 
 The server is a ROS 2 node written in C++ on rclcpp and the
 [MCP C++ SDK](https://github.com/yurirocha15/mcp-cpp-sdk). It needs nothing else running, such as
 rosbridge, and it works with every installed message, service and action type: types are loaded by
 name at run time, and messages go to and from JSON through their introspection layouts.
 
-```text
-### echo {"topic": "/turtle1/pose"}
-{
-  "messages": [
-    {"angular_velocity": 0.0, "linear_velocity": 0.0, "theta": 0.0, "x": 5.5444446, "y": 5.5444446}
-  ],
-  "topic": "/turtle1/pose",
-  "type": "turtlesim/msg/Pose"
-}
-### send_action_goal {"action": "/turtle1/rotate_absolute", "goal": {"theta": 0.0}}
-{
-  "accepted": true,
-  "action": "/turtle1/rotate_absolute",
-  "feedback_count": 105,
-  "last_feedback": {"remaining": -0.0064},
-  "result": {"delta": 1.664},
-  "status": "succeeded",
-  "type": "turtlesim/action/RotateAbsolute"
-}
-### publish {"topic": "/turtle1/cmd_vel", "message": {"linear": {"x": "fast"}}}  ERROR
-linear.x: expected a number, not "fast"
+## Try it in Docker
+
+The [demo](demo) image holds MoveIt's Panda arm demo, on simulated hardware, and the server. Build
+it from a clone of this repository, then start it:
+
+```sh
+git clone https://github.com/yurirocha15/mcp-ros2.git && cd mcp-ros2
+docker build -f demo/Dockerfile -t mcp-ros2-demo .
+docker run -d --rm --name mcp-ros2-demo -p 127.0.0.1:6080:6080 mcp-ros2-demo
 ```
 
-These are calls an MCP client made to the server, with turtlesim running next to it.
+Open <http://localhost:6080/vnc.html> and press Connect to see the arm in RViz. Then add the server
+to your agent, as [Connect an agent](#connect-an-agent) describes, with a command that starts it
+inside the container:
+
+```sh
+npx add-mcp "docker exec -i mcp-ros2-demo mcp-ros2" --name ros2-demo -g
+```
+
+Clients that read an `mcpServers` file take `"command": "docker"` and
+`"args": ["exec", "-i", "mcp-ros2-demo", "mcp-ros2"]`; [options](#options) go after `mcp-ros2`.
+Ask the agent to make the Panda arm wave hello, as in the recording above. `docker stop
+mcp-ros2-demo` ends the demo.
+
+The image build compiles the MCP C++ SDK, four compile jobs at a time; `--build-arg JOBS=<n>`
+changes that.
+
+## Install
+
+The server needs ROS 2 Jazzy or Lyrical. It uses rclcpp's generic service and action clients; the
+action one reached Jazzy in rclcpp 28.1.18, so Jazzy needs that release or a later one, and Humble
+is not supported. CI builds it and runs its tests on Jazzy and Lyrical: on Linux, on amd64 and
+arm64, with Fast DDS, Cyclone DDS and Zenoh; on Windows, with Fast DDS, Lyrical from its binary
+release and Jazzy from RoboStack.
+
+In a colcon workspace:
+
+```sh
+mkdir -p ~/mcp_ws/src && cd ~/mcp_ws/src
+git clone https://github.com/yurirocha15/mcp-ros2.git
+cd ~/mcp_ws
+source /opt/ros/jazzy/setup.bash
+rosdep install --from-paths src --ignore-src -y --skip-keys mcp_cpp_sdk
+colcon build --cmake-args -DCMAKE_BUILD_TYPE=Release
+```
+
+The MCP C++ SDK is not in the ROS package index yet; until it is, the build downloads it from
+GitHub when it is not installed.
+
+### Windows
+
+Install ROS 2 Lyrical as its
+[Windows binary install](https://docs.ros.org/en/lyrical/Get-Started/Installation/Windows-Install-Binary.html)
+describes, then, in the "x64 Native Tools Command Prompt for VS 2022", add Boost to its pixi
+environment and build:
+
+```bat
+cd C:\pixi_ws
+pixi add boost-cpp zlib
+pixi shell
+call C:\pixi_ws\ros2-windows\local_setup.bat
+mkdir C:\mcp_ws\src
+cd C:\mcp_ws\src
+git clone https://github.com/yurirocha15/mcp-ros2.git
+cd C:\mcp_ws
+colcon build --merge-install --cmake-args -DCMAKE_BUILD_TYPE=Release
+call install\local_setup.bat
+ros2 run mcp_ros2 mcp_ros2 --version
+```
+
+Jazzy's newest Windows binary release is older than rclcpp 28.1.18, so for Jazzy use a
+[RoboStack](https://robostack.github.io/GettingStarted.html) environment instead, with
+`https://prefix.dev/robostack-jazzy` and `conda-forge` as its channels. Add ROS, the build
+dependencies and the test dependencies to it in place of `pixi add boost-cpp zlib`, and leave out
+the `ros2-windows` setup script:
+
+```bat
+pixi add ros-jazzy-ros-base ros-jazzy-tf2-ros ros-dev-tools cmake openssl nlohmann_json zlib ^
+  "libboost-devel>=1.90,<1.91" ros-jazzy-ament-cmake-gtest ros-jazzy-test-msgs ros-jazzy-example-interfaces
+```
+
+## Connect an agent
+
+The server speaks MCP over standard input and output, so the client starts it. It needs the ROS
+environment of the system it joins, so the command sources it first.
+[add-mcp](https://github.com/neon-solutions/add-mcp), which runs on Node.js, adds the server to MCP
+clients such as Claude Code, Codex, Cursor, Gemini CLI, OpenCode, VS Code and Zed. It finds the
+clients installed on this machine and asks which ones to set up:
+
+```sh
+npx add-mcp /bin/bash --name ros2 -g --args -c --args \
+  "source /opt/ros/jazzy/setup.bash && source ~/mcp_ws/install/setup.bash && exec ros2 run mcp_ros2 mcp_ros2"
+```
+
+Clients that read an `mcpServers` file take this entry:
+
+```json
+{
+  "mcpServers": {
+    "ros2": {
+      "command": "bash",
+      "args": [
+        "-c",
+        "source /opt/ros/jazzy/setup.bash && source ~/mcp_ws/install/setup.bash && exec ros2 run mcp_ros2 mcp_ros2"
+      ]
+    }
+  }
+}
+```
+
+Set `ROS_DOMAIN_ID` in the command, as for any node, to join another domain. The server finds the
+interface types of the packages in that environment, so source the workspace that holds your own
+message packages too.
+
+## Things to ask
+
+The agent picks the tools itself. For example:
+
+- "What is running, and is anything wrong?"
+- "Why does /scan have no messages?"
+- "Show me what the front camera sees."
+- "Drive forward half a meter, slowly, then stop."
+- "Move the arm to its ready pose."
+- "Record /odom and /scan for 30 seconds." (with `--bag-dir`)
+- "Start the bringup launch file of my_robot." (with `--allow-launch`)
 
 ## Tools
 
@@ -118,6 +224,32 @@ of `ros://topic/<name>`, from the running system.
 
 ## Messages as JSON
 
+These calls, which an MCP client made with turtlesim running, send and receive messages, and
+show an error:
+
+```text
+### echo {"topic": "/turtle1/pose"}
+{
+  "messages": [
+    {"angular_velocity": 0.0, "linear_velocity": 0.0, "theta": 0.0, "x": 5.5444446, "y": 5.5444446}
+  ],
+  "topic": "/turtle1/pose",
+  "type": "turtlesim/msg/Pose"
+}
+### send_action_goal {"action": "/turtle1/rotate_absolute", "goal": {"theta": 0.0}}
+{
+  "accepted": true,
+  "action": "/turtle1/rotate_absolute",
+  "feedback_count": 105,
+  "last_feedback": {"remaining": -0.0064},
+  "result": {"delta": 1.664},
+  "status": "succeeded",
+  "type": "turtlesim/action/RotateAbsolute"
+}
+### publish {"topic": "/turtle1/cmd_vel", "message": {"linear": {"x": "fast"}}}  ERROR
+linear.x: expected a number, not "fast"
+```
+
 A message is a JSON object with the type's field names. Nested messages are objects and arrays are
 JSON arrays; fields left out of a message you send keep their defaults. A
 `builtin_interfaces/msg/Time` field, such as `header.stamp`, may be given as `"now"`. NaN and
@@ -127,112 +259,12 @@ In messages the server returns, arrays longer than `--max-array` (64 by default;
 `max_array` per call) come back as `{"length": n, "head": [the first values]}`, so a camera image
 does not flood the agent's context.
 
-When a message does not fit its type, the error names the field, as in
-`linear.x: expected a number, not "fast"` or
+When a message does not fit its type, the error names the field, as in the last call above or
 `linear.q: geometry_msgs/msg/Vector3 has no such field; its fields are x, y, z`.
 
 `echo` subscribes with a QoS that matches every publisher of the topic: reliable only when all of
 them are, and transient-local only when all of them are. `topic_info` shows each side's QoS when
 messages do not arrive.
-
-## Requirements
-
-ROS 2 Jazzy or Lyrical. The server uses rclcpp's generic service and action clients; the action one
-reached Jazzy in rclcpp 28.1.18, so Jazzy needs that release or a later one, and Humble is not
-supported. CI builds it and runs its tests on Jazzy and Lyrical: on Linux, on amd64 and arm64, with
-Fast DDS, Cyclone DDS and Zenoh; on Windows, with Fast DDS, Lyrical from its binary release and
-Jazzy from RoboStack.
-
-## Building
-
-In a colcon workspace:
-
-```sh
-mkdir -p ~/mcp_ws/src && cd ~/mcp_ws/src
-git clone https://github.com/yurirocha15/mcp-ros2.git
-cd ~/mcp_ws
-source /opt/ros/jazzy/setup.bash
-rosdep install --from-paths src --ignore-src -y --skip-keys mcp_cpp_sdk
-colcon build --cmake-args -DCMAKE_BUILD_TYPE=Release
-```
-
-The MCP C++ SDK is not in the ROS package index yet; until it is, the build downloads it from
-GitHub when it is not installed.
-
-### Windows
-
-Install ROS 2 Lyrical as its
-[Windows binary install](https://docs.ros.org/en/lyrical/Get-Started/Installation/Windows-Install-Binary.html)
-describes, then, in the "x64 Native Tools Command Prompt for VS 2022", add Boost to its pixi
-environment and build:
-
-```bat
-cd C:\pixi_ws
-pixi add boost-cpp zlib
-pixi shell
-call C:\pixi_ws\ros2-windows\local_setup.bat
-mkdir C:\mcp_ws\src
-cd C:\mcp_ws\src
-git clone https://github.com/yurirocha15/mcp-ros2.git
-cd C:\mcp_ws
-colcon build --merge-install --cmake-args -DCMAKE_BUILD_TYPE=Release
-call install\local_setup.bat
-ros2 run mcp_ros2 mcp_ros2 --version
-```
-
-Jazzy's newest Windows binary release is older than rclcpp 28.1.18, so for Jazzy use a
-[RoboStack](https://robostack.github.io/GettingStarted.html) environment instead, with
-`https://prefix.dev/robostack-jazzy` and `conda-forge` as its channels. Add ROS, the build
-dependencies and the test dependencies to it in place of `pixi add boost-cpp zlib`, and leave out
-the `ros2-windows` setup script:
-
-```bat
-pixi add ros-jazzy-ros-base ros-jazzy-tf2-ros ros-dev-tools cmake openssl nlohmann_json zlib ^
-  "libboost-devel>=1.90,<1.91" ros-jazzy-ament-cmake-gtest ros-jazzy-test-msgs ros-jazzy-example-interfaces
-```
-
-## Using it from an agent
-
-The server speaks MCP over standard input and output, so the client starts it. It needs the ROS
-environment of the system it joins, so the command sources it first.
-[add-mcp](https://github.com/neon-solutions/add-mcp), which runs on Node.js, adds the server to MCP
-clients such as Claude Code, Codex, Cursor, Gemini CLI, OpenCode, VS Code and Zed. It finds the
-clients installed on this machine and asks which ones to set up:
-
-```sh
-npx add-mcp /bin/bash --name ros2 -g --args -c --args \
-  "source /opt/ros/jazzy/setup.bash && source ~/mcp_ws/install/setup.bash && exec ros2 run mcp_ros2 mcp_ros2"
-```
-
-Clients that read an `mcpServers` file take this entry:
-
-```json
-{
-  "mcpServers": {
-    "ros2": {
-      "command": "bash",
-      "args": [
-        "-c",
-        "source /opt/ros/jazzy/setup.bash && source ~/mcp_ws/install/setup.bash && exec ros2 run mcp_ros2 mcp_ros2"
-      ]
-    }
-  }
-}
-```
-
-Set `ROS_DOMAIN_ID` in the command, as for any node, to join another domain. The server finds the
-interface types of the packages in that environment, so source the workspace that holds your own
-message packages too.
-
-With `--transport=http` the server listens for MCP over HTTP instead, on 127.0.0.1:9797 by default.
-Listening on another address needs a way to authenticate callers: a bearer token (`--token` or
-`MCP_ROS2_TOKEN`), client certificates (`--tls-client-ca`), or both. `--tls-cert` and `--tls-key`
-serve HTTPS, so the token does not cross the network in clear text:
-
-```sh
-ros2 run mcp_ros2 mcp_ros2 --transport=http --host=0.0.0.0 \
-  --tls-cert=server.pem --tls-key=server-key.pem --token="$(cat token.txt)"
-```
 
 ## Options
 
@@ -264,6 +296,18 @@ router.
 
 Arguments after `--ros-args` go to ROS, such as `--ros-args -r __ns:=/robot1` or
 `--ros-args -p use_sim_time:=true`; with simulation time, `"now"` stamps follow `/clock`.
+
+## Over HTTP
+
+With `--transport=http` the server listens for MCP over HTTP instead, on 127.0.0.1:9797 by default.
+Listening on another address needs a way to authenticate callers: a bearer token (`--token` or
+`MCP_ROS2_TOKEN`), client certificates (`--tls-client-ca`), or both. `--tls-cert` and `--tls-key`
+serve HTTPS, so the token does not cross the network in clear text:
+
+```sh
+ros2 run mcp_ros2 mcp_ros2 --transport=http --host=0.0.0.0 \
+  --tls-cert=server.pem --tls-key=server-key.pem --token="$(cat token.txt)"
+```
 
 ## Safety
 
@@ -301,6 +345,28 @@ with the nodes it started, and the server stops what is left when it exits.
 
 `--bag-dir` lets an agent record topics into bags in that directory, under plain names such as
 `drive_1`; `--read-only` leaves out `bag_record`.
+
+## Troubleshooting
+
+**The agent sees no nodes, or not all of them.** The server joins the ROS network as any node does,
+so it needs the system's `ROS_DOMAIN_ID`, `RMW_IMPLEMENTATION` and discovery settings
+(`ROS_AUTOMATIC_DISCOVERY_RANGE`, `ROS_STATIC_PEERS`), and with `rmw_zenoh_cpp` a running Zenoh
+router. A client started from a desktop launcher does not have the variables your shell sets, so set
+them in the server's command. On a large graph or a slow network, raise `--discovery-wait`.
+
+**A message, service or action type is unknown.** Source the workspace that holds its package in
+the server's command (see [Connect an agent](#connect-an-agent)).
+
+**A tool is missing.** `--read-only` leaves out the tools that act; the tools that start programs
+need `--allow-launch`, the bag tools `--bag-dir`, and `get_logs` a `--log-buffer` above 0.
+
+**A call is refused.** `--allow` and `--deny` limit what the tools that act may touch, and the error
+names the rule. With `--confirm`, a call goes ahead only once you accept it in the client.
+
+**The client cannot start the server.** Run the client's command in a terminal: the server waits
+for MCP messages on its standard input and prints errors, such as an unknown option, on standard
+error. The [MCP Inspector](https://github.com/modelcontextprotocol/inspector) can call its tools by
+hand.
 
 ## How it works
 
