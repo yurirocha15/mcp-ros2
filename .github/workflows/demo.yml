@@ -44,7 +44,8 @@ jobs:
       - name: Start the demo
         run: docker run -d --name mcp-ros2-demo -p 127.0.0.1:6080:6080 mcp-ros2-demo
 
-      # As an MCP client would: waits for the arm's controller, then sends it a trajectory.
+      # As an MCP client would: waits for the arm's controller to be active, then sends it a
+      # trajectory. The controller offers its action before it accepts goals.
       - name: Move the arm through the server
         shell: python3 {0}
         run: |
@@ -76,12 +77,23 @@ jobs:
               sys.exit(f"{method}: the server exited")
 
 
-          def call(tool, arguments):
+          def call(tool, arguments, check=True):
               result = request("tools/call", {"name": tool, "arguments": arguments})
               text = "".join(part.get("text", "") for part in result["content"])
               if result.get("isError"):
-                  sys.exit(f"{tool}: {text}")
+                  if check:
+                      sys.exit(f"{tool}: {text}")
+                  return None
               return result.get("structuredContent") or json.loads(text)
+
+
+          def arm_active():
+              # The call fails while the controller manager is starting.
+              reply = call("call_service", {"service": "/controller_manager/list_controllers",
+                                            "timeout": 2}, check=False)
+              controllers = reply["response"]["controller"] if reply else []
+              return any(controller["name"] == "panda_arm_controller" and controller["state"] == "active"
+                         for controller in controllers)
 
 
           request("initialize", {"protocolVersion": "2025-11-25", "capabilities": {},
@@ -90,9 +102,9 @@ jobs:
 
           action = "/panda_arm_controller/follow_joint_trajectory"
           deadline = time.monotonic() + 180
-          while action not in json.dumps(call("list_actions", {})):
+          while not arm_active():
               if time.monotonic() > deadline:
-                  sys.exit(f"{action} did not start")
+                  sys.exit("panda_arm_controller did not become active")
               time.sleep(2)
 
           goal = {"trajectory": {
