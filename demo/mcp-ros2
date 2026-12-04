@@ -1,0 +1,5 @@
+#!/bin/bash
+# Starts mcp-ros2 in the demo's ROS environment: docker exec -i mcp-ros2-demo mcp-ros2 [options]
+source "/opt/ros/${ROS_DISTRO}/setup.bash"
+source /ws/install/setup.bash
+exec /ws/install/mcp_ros2/lib/mcp_ros2/mcp_ros2 "$@"

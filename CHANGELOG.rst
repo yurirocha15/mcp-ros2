@@ -16,3 +16,4 @@ Forthcoming
   them.
 * ``--confirm``, which asks the user before each call that starts or changes something.
 * Prompts for common checks, and completions of node, topic and frame names.
+* A Docker demo with MoveIt's Panda arm, to try the server from any MCP client without installing ROS.
