@@ -1,0 +1,112 @@
+name: Demo
+
+# Builds the Docker demo and moves its arm through the server. The image installs MoveIt from the ROS
+# apt repository, so the job also runs weekly to catch changes there.
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/demo.yml
+      - CMakeLists.txt
+      - demo/**
+      - "!demo/wave.gif"
+      - package.xml
+      - src/**
+  pull_request:
+    paths:
+      - .github/workflows/demo.yml
+      - CMakeLists.txt
+      - demo/**
+      - "!demo/wave.gif"
+      - package.xml
+      - src/**
+  schedule:
+    - cron: "23 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: demo-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  demo:
+    name: Docker demo
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build the image
+        run: docker build --pull -f demo/Dockerfile -t mcp-ros2-demo .
+
+      - name: Start the demo
+        run: docker run -d --name mcp-ros2-demo -p 127.0.0.1:6080:6080 mcp-ros2-demo
+
+      # As an MCP client would: waits for the arm's controller, then sends it a trajectory.
+      - name: Move the arm through the server
+        shell: python3 {0}
+        run: |
+          import json
+          import subprocess
+          import sys
+          import time
+
+          server = subprocess.Popen(["docker", "exec", "-i", "mcp-ros2-demo", "mcp-ros2"],
+                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+          last_id = 0
+
+
+          def send(message):
+              server.stdin.write(json.dumps({"jsonrpc": "2.0", **message}) + "\n")
+              server.stdin.flush()
+
+
+          def request(method, params):
+              global last_id
+              last_id += 1
+              send({"id": last_id, "method": method, "params": params})
+              for line in server.stdout:
+                  message = json.loads(line)
+                  if message.get("id") == last_id and "method" not in message:
+                      if "error" in message:
+                          sys.exit(f"{method}: {message['error']}")
+                      return message["result"]
+              sys.exit(f"{method}: the server exited")
+
+
+          def call(tool, arguments):
+              result = request("tools/call", {"name": tool, "arguments": arguments})
+              text = "".join(part.get("text", "") for part in result["content"])
+              if result.get("isError"):
+                  sys.exit(f"{tool}: {text}")
+              return result.get("structuredContent") or json.loads(text)
+
+
+          request("initialize", {"protocolVersion": "2025-11-25", "capabilities": {},
+                                 "clientInfo": {"name": "demo-check", "version": "1"}})
+          send({"method": "notifications/initialized"})
+
+          action = "/panda_arm_controller/follow_joint_trajectory"
+          deadline = time.monotonic() + 180
+          while action not in json.dumps(call("list_actions", {})):
+              if time.monotonic() > deadline:
+                  sys.exit(f"{action} did not start")
+              time.sleep(2)
+
+          goal = {"trajectory": {
+              "joint_names": [f"panda_joint{i}" for i in range(1, 8)],
+              "points": [{"positions": [0.6, -0.4, 0.0, -2.0, 0.0, 1.6, 0.8],
+                          "time_from_start": {"sec": 2}}]}}
+          result = call("send_action_goal", {"action": action, "goal": goal, "timeout": 60})
+          print(json.dumps({key: result.get(key) for key in ("accepted", "status", "result")}))
+          if result.get("status") != "succeeded" or result["result"].get("error_code") != 0:
+              sys.exit("The arm did not follow the trajectory")
+
+      - name: Check the web view
+        run: curl -fsS -o /dev/null http://127.0.0.1:6080/vnc.html
+
+      - name: Show the demo's output
+        if: failure()
+        run: docker logs mcp-ros2-demo
