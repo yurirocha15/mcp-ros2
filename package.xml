@@ -16,14 +16,17 @@
 
   <buildtool_depend>ament_cmake</buildtool_depend>
 
+  <!-- The SDK's own dependencies, for builds that fetch the SDK. -->
   <build_depend>boost</build_depend>
+  <build_depend>libssl-dev</build_depend>
   <build_depend>nlohmann-json-dev</build_depend>
+  <!-- Headers for PNG compression; packaging adds the runtime library. -->
+  <build_depend>zlib</build_depend>
 
   <depend>action_msgs</depend>
   <depend version_gte="1.8.3">ament_index_cpp</depend>
   <depend>diagnostic_msgs</depend>
   <depend>geometry_msgs</depend>
-  <depend>libssl-dev</depend>
   <depend>lifecycle_msgs</depend>
   <depend>mcp_cpp_sdk</depend>
   <depend>nav_msgs</depend>
@@ -41,7 +44,6 @@
   <depend>sensor_msgs</depend>
   <depend>tf2</depend>
   <depend>tf2_ros</depend>
-  <depend>zlib</depend>
 
   <!-- The launch, run and bag tools start programs with the ros2 command. -->
   <exec_depend>ros2bag</exec_depend>
