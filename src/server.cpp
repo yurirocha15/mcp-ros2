@@ -29,6 +29,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -3161,8 +3162,12 @@ RosTools::RosTools(mcp::Server& server, Ros& ros, const Options& options, Spawn 
         [watches = watches_](mcp::Context& ctx, const mcp::ReadResourceRequestParams& params) {
             return read_topic(ctx, watches, params.uri);
         });
-    server.on_subscribe([watches = watches_](const std::string& uri) { watches->subscribe(uri); });
-    server.on_unsubscribe([watches = watches_](const std::string& uri) { watches->unsubscribe(uri); });
+    server.on_subscribe([watches = watches_](const mcp::Context& /*ctx*/, std::string_view uri) {
+        watches->subscribe(std::string(uri));
+    });
+    server.on_unsubscribe([watches = watches_](const mcp::Context& /*ctx*/, std::string_view uri) {
+        watches->unsubscribe(std::string(uri));
+    });
     server.capabilities().resources->subscribe = true;
 }
 

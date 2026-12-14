@@ -2,6 +2,10 @@
 Changelog for package mcp_ros2
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
+Forthcoming
+-----------
+* Uses the MCP C++ SDK 0.5.0.
+
 0.1.0 (2026-12-05)
 ------------------
 * An MCP server for ROS 2: list the graph, read and publish messages, call services, send and follow

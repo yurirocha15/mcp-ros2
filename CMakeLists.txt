@@ -47,9 +47,9 @@ find_package(ZLIB REQUIRED)
 
 ament_package_xml()
 
-# The MCP C++ SDK 0.4.0: the installed package (as on the ROS build farm),
+# The MCP C++ SDK 0.5.0: the installed package (as on the ROS build farm),
 # otherwise a copy fetched from GitHub.
-find_package(mcp-cpp-sdk 0.4.0 CONFIG QUIET)
+find_package(mcp-cpp-sdk 0.5.0 CONFIG QUIET)
 if(mcp-cpp-sdk_FOUND)
   if(TARGET mcp::sdk)
     set(_mcp_sdk mcp::sdk)
@@ -64,7 +64,7 @@ else()
     )
   endif()
   set(MCP_ROS2_SDK_GIT_TAG
-      "v0.4.0"
+      "v0.5.0"
       CACHE STRING "mcp-cpp-sdk commit or tag to fetch")
   set(MCP_CPP_SDK_BUILD_SHARED
       OFF
