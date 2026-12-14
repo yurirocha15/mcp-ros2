@@ -2,7 +2,7 @@
 <?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
 <package format="3">
   <name>mcp_ros2</name>
-  <version>0.1.0</version>
+  <version>0.1.1</version>
   <description>
     An MCP server for ROS 2: it lets AI agents inspect a running ROS 2 system and act on it,
     as a node of its own. Topics, services, actions, parameters and transforms of any installed
