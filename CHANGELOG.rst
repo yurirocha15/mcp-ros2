@@ -2,6 +2,10 @@
 Changelog for package mcp_ros2
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
+Forthcoming
+-----------
+* Debian package builds, such as the ROS build farm's, require the installed MCP C++ SDK.
+
 0.1.1 (2026-12-15)
 ------------------
 * Uses the MCP C++ SDK 0.5.0.

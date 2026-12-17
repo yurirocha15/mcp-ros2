@@ -47,9 +47,15 @@ find_package(ZLIB REQUIRED)
 
 ament_package_xml()
 
-# The MCP C++ SDK 0.5.0: the installed package (as on the ROS build farm),
-# otherwise a copy fetched from GitHub.
-find_package(mcp-cpp-sdk 0.5.0 CONFIG QUIET)
+# The MCP C++ SDK 0.5.0: the installed package, otherwise a copy fetched from
+# GitHub. Debian package builds, such as the ROS build farm's, set
+# FETCHCONTENT_FULLY_DISCONNECTED; there the installed package is required.
+option(MCP_ROS2_FETCH_SDK "Fetch the MCP C++ SDK when it is not installed" ON)
+if(MCP_ROS2_FETCH_SDK AND NOT FETCHCONTENT_FULLY_DISCONNECTED)
+  find_package(mcp-cpp-sdk 0.5.0 CONFIG QUIET)
+else()
+  find_package(mcp-cpp-sdk 0.5.0 CONFIG REQUIRED)
+endif()
 if(mcp-cpp-sdk_FOUND)
   if(TARGET mcp::sdk)
     set(_mcp_sdk mcp::sdk)
@@ -57,12 +63,6 @@ if(mcp-cpp-sdk_FOUND)
     set(_mcp_sdk mcp::sdk_static)
   endif()
 else()
-  option(MCP_ROS2_FETCH_SDK "Fetch the MCP C++ SDK when it is not installed" ON)
-  if(NOT MCP_ROS2_FETCH_SDK)
-    message(
-      FATAL_ERROR "The MCP C++ SDK (CMake package mcp-cpp-sdk) is not installed"
-    )
-  endif()
   set(MCP_ROS2_SDK_GIT_TAG
       "v0.5.0"
       CACHE STRING "mcp-cpp-sdk commit or tag to fetch")
